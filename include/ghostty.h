@@ -1454,10 +1454,24 @@ typedef enum {
   GHOSTTY_TERMINAL_PRODUCER_RESULT_SEMANTIC_FAILURE,
 } ghostty_terminal_producer_result_e;
 
+// Receives the bytes a producer's terminal writes back to the program by
+// itself: answers to queries, mode 2048 size reports and kitty graphics
+// replies. It runs only during ghostty_terminal_producer_feed, _resize and
+// _resize_and_feed, under the terminal's lock, so it must not call back into
+// the producer or a surface on its terminal. The bytes are borrowed for the
+// call.
+typedef void (*ghostty_terminal_producer_write_cb)(void*,
+                                                   const uint8_t*,
+                                                   size_t);
+
 typedef struct {
   uint16_t columns;
   uint16_t rows;
   size_t max_scrollback;
+  // Optional. Without it the terminal answers nothing. With it, size reports
+  // use the cell size of the last resize and are not sent before one.
+  ghostty_terminal_producer_write_cb write;
+  void* userdata;
 } ghostty_terminal_producer_config_s;
 
 // Renderer-only surface over an externally supplied ghostty_terminal_t.
@@ -1589,12 +1603,13 @@ typedef struct {
   bool backend_sized_grid;
 } ghostty_terminal_surface_config_s;
 
-// Returns the default producer configuration: 80 columns, 24 rows, and 10,000
-// bytes of scrollback. Zero max_scrollback disables scrollback.
+// Returns the default producer configuration: 80 columns, 24 rows, 10,000
+// bytes of scrollback and no write callback. Zero max_scrollback disables
+// scrollback.
 GHOSTTY_API ghostty_terminal_producer_config_s
 ghostty_terminal_producer_config_new(void);
 // Creates a new terminal and its persistent VT parser without a PTY,
-// subprocess, transport, callbacks, or renderer. All calls for one producer
+// subprocess, transport, or renderer. All calls for one producer
 // must be serialized by the caller. Feed input is length-delimited, preserves
 // parser state across calls, and does not notify renderers. After feeding a
 // terminal with a live surface, the host calls
@@ -1626,9 +1641,10 @@ GHOSTTY_API ghostty_terminal_producer_result_e ghostty_terminal_producer_feed(
 // cell pixel size, keeping the parser state, the retained terminal and any
 // renderer attached to it. All four values must be nonzero; invalid input is
 // rejected without changing the terminal. A same-size call still applies the
-// cell pixel size. The terminal's usual resize effects apply (the scroll
-// region and synchronized output are reset). The host keeps any live surface
-// in step with the new size. An allocation failure poisons the producer
+// cell pixel size. The terminal's usual resize effects apply: synchronized
+// output ends, and a change of rows or columns resets the scroll region. The host keeps any live surface
+// in step with the new size. With mode 2048 on, the new size is reported
+// through the write callback. An allocation failure poisons the producer
 // (SEMANTIC_FAILURE).
 GHOSTTY_API ghostty_terminal_producer_result_e ghostty_terminal_producer_resize(
     ghostty_terminal_producer_t,

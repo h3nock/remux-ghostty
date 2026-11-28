@@ -6,7 +6,10 @@
 const std = @import("std");
 const global = @import("../global.zig");
 const SharedTerminal = @import("Shared.zig");
-const TerminalStream = @import("../terminal/stream_terminal.zig").Stream;
+const stream_terminal = @import("../terminal/stream_terminal.zig");
+const TerminalStream = stream_terminal.Stream;
+const Handler = stream_terminal.Handler;
+const size_report = @import("../terminal/size_report.zig");
 
 pub const Result = enum(c_int) {
     ok,
@@ -19,7 +22,16 @@ pub const Config = extern struct {
     columns: u16 = 80,
     rows: u16 = 24,
     max_scrollback: usize = 10_000,
+    /// Called with the bytes the terminal writes back to the program by
+    /// itself: answers to queries, mode 2048 size reports and kitty graphics
+    /// replies. Without it the terminal answers nothing.
+    write: ?WriteFn = null,
+    userdata: ?*anyopaque = null,
 };
+
+/// Runs during a feed, resize or resize and feed, under the terminal's lock.
+/// The bytes are borrowed for the call.
+pub const WriteFn = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
 pub const Producer = struct {
     alloc: std.mem.Allocator,
@@ -31,6 +43,13 @@ pub const Producer = struct {
     /// poisoned producer rejects further feeds and resizes; its terminal
     /// stays valid for display until the host replaces the producer.
     poisoned: bool = false,
+
+    write: ?WriteFn,
+    userdata: ?*anyopaque,
+
+    /// The cell size of the last resize, for size reports. Unknown until the
+    /// first resize: the configuration carries no pixel geometry.
+    cell_size: ?struct { width: u32, height: u32 } = null,
 
     fn init(
         alloc: std.mem.Allocator,
@@ -50,8 +69,40 @@ pub const Producer = struct {
             .alloc = alloc,
             .terminal = terminal,
             .stream = terminal.terminal.vtStream(),
+            .write = config.write,
+            .userdata = config.userdata,
         };
+        // Without a host to write to, the stream stays read-only.
+        if (config.write != null) {
+            self.stream.handler.effects.write_pty = &writeTrampoline;
+            self.stream.handler.effects.size = &sizeTrampoline;
+        }
         return self;
+    }
+
+    fn fromHandler(handler: *Handler) *Producer {
+        const stream: *TerminalStream = @fieldParentPtr("handler", handler);
+        return @alignCast(@fieldParentPtr("stream", stream));
+    }
+
+    fn writeTrampoline(handler: *Handler, data: []const u8) void {
+        const self = fromHandler(handler);
+        const func = self.write orelse return;
+        // Once the stream has failed to apply input, the terminal may not
+        // reflect what the program wrote, so neither may its answers.
+        if (handler.semantic_failure or data.len == 0) return;
+        func(self.userdata, data.ptr, data.len);
+    }
+
+    fn sizeTrampoline(handler: *Handler) ?size_report.Size {
+        const self = fromHandler(handler);
+        const cell = self.cell_size orelse return null;
+        return .{
+            .rows = handler.terminal.rows,
+            .columns = handler.terminal.cols,
+            .cell_width = cell.width,
+            .cell_height = cell.height,
+        };
     }
 
     fn deinit(self: *Producer) void {
@@ -115,8 +166,8 @@ pub const Producer = struct {
         cell_height_px: u32,
     ) Result {
         if (self.poisoned) return .semantic_failure;
-        const terminal = &self.terminal.terminal;
-        terminal.resize(terminal.gpa(), .{
+        // Through the stream's handler, which writes the mode 2048 report.
+        self.stream.handler.resize(.{
             .cols = columns,
             .rows = rows,
             .cell_size_px = .{ .width = cell_width_px, .height = cell_height_px },
@@ -130,6 +181,7 @@ pub const Producer = struct {
                 return .semantic_failure;
             },
         };
+        self.cell_size = .{ .width = cell_width_px, .height = cell_height_px };
         return .ok;
     }
 };
@@ -803,4 +855,138 @@ test "terminal producer resize and feed is never observed between its steps" {
 
     try testing.expect(observer.observed.load(.monotonic) > 0);
     try testing.expectEqual(@as(usize, 0), observer.mismatches.load(.monotonic));
+}
+
+const ReplyRecorder = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    calls: usize = 0,
+
+    fn write(userdata: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
+        const self: *ReplyRecorder = @ptrCast(@alignCast(userdata.?));
+        self.calls += 1;
+        self.bytes.appendSlice(std.testing.allocator, data[0..len]) catch @panic("out of memory");
+    }
+
+    fn config(self: *ReplyRecorder) Config {
+        return .{ .columns = 80, .rows = 24, .write = &write, .userdata = self };
+    }
+
+    fn clear(self: *ReplyRecorder) void {
+        self.bytes.clearRetainingCapacity();
+        self.calls = 0;
+    }
+
+    fn deinit(self: *ReplyRecorder) void {
+        self.bytes.deinit(std.testing.allocator);
+    }
+};
+
+fn newProducer(config: Config) !*Producer {
+    var out: ?*Producer = null;
+    try std.testing.expectEqual(Result.ok, ghostty_terminal_producer_new(&config, &out));
+    return out.?;
+}
+
+fn feedText(producer: *Producer, text: []const u8) Result {
+    return ghostty_terminal_producer_feed(producer, text.ptr, text.len);
+}
+
+test "terminal producer writes the terminal's replies through its callback" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048$p"));
+    try testing.expectEqualStrings("\x1B[?2048;2$y", recorder.bytes.items);
+}
+
+test "terminal producer without a write callback stays read-only" {
+    const testing = std.testing;
+    const producer = try newProducer(ghostty_terminal_producer_config_new());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048$p\x1B[?2048h"));
+    try testing.expect(producer.stream.handler.effects.write_pty == null);
+    try testing.expect(producer.stream.handler.effects.size == null);
+}
+
+test "terminal producer reports its size when a program turns mode 2048 on" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(@as(usize, 0), recorder.calls);
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048h"));
+    try testing.expectEqualStrings("\x1B[48;24;80;432;720t", recorder.bytes.items);
+}
+
+test "terminal producer reports no size before it has pixel geometry" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048h"));
+    try testing.expectEqual(@as(usize, 0), recorder.calls);
+}
+
+test "terminal producer reports a resize while mode 2048 is on" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048h"));
+    recorder.clear();
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 100, 30, 9, 18));
+    try testing.expectEqualStrings("\x1B[48;30;100;540;900t", recorder.bytes.items);
+}
+
+test "terminal producer resize and feed reports the size before the fed bytes' replies" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048h"));
+    recorder.clear();
+
+    const query = "\x1B[?2048$p";
+    try testing.expectEqual(
+        Result.ok,
+        ghostty_terminal_producer_resize_and_feed(producer, 100, 30, 9, 18, query.ptr, query.len),
+    );
+    try testing.expectEqualStrings("\x1B[48;30;100;540;900t\x1B[?2048;1$y", recorder.bytes.items);
+}
+
+test "terminal producer writes nothing once poisoned" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const producer = try Producer.init(failing.allocator(), recorder.config());
+    defer producer.deinit();
+    try testing.expectEqual(Result.ok, producer.resize(80, 24, 9, 18));
+    try testing.expectEqual(Result.ok, producer.feed("\x1B[?2048h"));
+    recorder.clear();
+
+    // The query after the failure, in the same feed, goes unanswered too.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectEqual(Result.semantic_failure, producer.feed("\x1B]2;unavailable\x1B\\\x1B[?2048$p"));
+    failing.fail_index = std.math.maxInt(usize);
+
+    try testing.expectEqual(Result.semantic_failure, producer.feed("\x1B[?2048$p"));
+    try testing.expectEqual(Result.semantic_failure, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(@as(usize, 0), recorder.calls);
 }
