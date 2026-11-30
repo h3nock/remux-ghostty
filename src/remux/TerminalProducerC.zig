@@ -1018,8 +1018,8 @@ test "terminal producer answers an image query by default" {
     const producer = try newProducer(recorder.config());
     defer ghostty_terminal_producer_free(producer);
 
-    try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\"));
-    try testing.expectEqualStrings("\x1b_Gi=1;OK\x1b\\", recorder.bytes.items);
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=q,t=d,f=24,i=31,s=1,v=1;AAAA\x1b\\"));
+    try testing.expectEqualStrings("\x1b_Gi=31;OK\x1b\\", recorder.bytes.items);
 }
 
 test "terminal producer without kitty graphics answers no image query" {
@@ -1031,7 +1031,7 @@ test "terminal producer without kitty graphics answers no image query" {
     const producer = try newProducer(config);
     defer ghostty_terminal_producer_free(producer);
 
-    try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\"));
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=q,t=d,f=24,i=31,s=1,v=1;AAAA\x1b\\"));
     try testing.expectEqual(@as(usize, 0), recorder.calls);
 }
 
