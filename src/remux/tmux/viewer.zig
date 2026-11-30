@@ -1871,7 +1871,9 @@ pub const Viewer = struct {
         // Ensure we can add the windows
         try self.windows.ensureTotalCapacity(self.alloc, windows.len);
 
-        // Hydrate all newly discovered panes in one explicit command group.
+        // Hydrate all newly discovered panes in one explicit command group,
+        // the shown window's first: tmux answers in order down one stream,
+        // and a pane draws only once its own captures are in.
         var added: std.ArrayList(usize) = .empty;
         defer added.deinit(self.alloc);
         {
@@ -1880,6 +1882,7 @@ pub const Viewer = struct {
                 if (!self.panes.contains(kv.key_ptr.*)) try added.append(self.alloc, kv.key_ptr.*);
             }
         }
+        orderForHydration(windows, added.items);
         try self.queueHydrationGroup(&panes, added.items);
 
         // Transfer only the bounded UTF-8 suffixes that belong to newly
@@ -1965,6 +1968,32 @@ pub const Viewer = struct {
             if (window.is_active) return layoutContains(window.layout, pane_id);
         }
         return false;
+    }
+
+    /// Puts `pane_ids` in hydration order, in place: the current window's
+    /// active pane, then the rest of the current window, then every other
+    /// pane, each group in the order given.
+    fn orderForHydration(windows: []const Window, pane_ids: []usize) void {
+        if (pane_ids.len < 2) return;
+        const current = for (windows) |window| {
+            if (window.is_active) break window;
+        } else return;
+        // The current window's panes move to the front, keeping their order.
+        var front: usize = 0;
+        for (0..pane_ids.len) |i| {
+            const id = pane_ids[i];
+            if (!layoutContains(current.layout, id)) continue;
+            std.mem.copyBackwards(usize, pane_ids[front + 1 .. i + 1], pane_ids[front..i]);
+            pane_ids[front] = id;
+            front += 1;
+        }
+        // Then its active pane goes first of all.
+        for (pane_ids[0..front], 0..) |id, i| {
+            if (id != current.active_pane_id) continue;
+            std.mem.copyBackwards(usize, pane_ids[1 .. i + 1], pane_ids[0..i]);
+            pane_ids[0] = id;
+            break;
+        }
     }
 
     fn layoutContains(layout: Layout, pane_id: usize) bool {
@@ -3553,6 +3582,7 @@ pub const Viewer = struct {
             if (pane.hydration_refusals >= 2) return error.HydrationFailed;
             try retry.append(self.alloc, kv.key_ptr.*);
         }
+        orderForHydration(self.windows.items, retry.items);
         try self.queueHydrationGroup(&self.panes, retry.items);
         for (retry.items) |id| self.panes.get(id).?.awaiting_recheck = false;
     }
@@ -4665,6 +4695,106 @@ test "unsupported tmux exits before topology hydration" {
             }).check,
         },
     });
+}
+
+test "first hydration fetches the current window's active pane first" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // The current window is listed last and is split; its active pane, %2,
+    // is the second leaf of its layout.
+    const split = "9c1f,83x44,0,0{41x44,0,0,1,41x44,42,0,2}";
+    try testViewer(&viewer, &.{
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "order",
+            } } },
+            .contains_command = "display-message",
+        },
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    "$1 @0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell\n" ++
+                        "$1 @1 1 %2 83 44 " ++ split ++ " " ++ split ++ " work",
+                ),
+            } },
+            .check = (struct {
+                fn check(_: *Viewer, actions: []const Viewer.Action) anyerror!void {
+                    const group = for (actions) |action| switch (action) {
+                        .command => |g| if (std.mem.startsWith(u8, g.members[0], "list-panes -s -F '#{pane_id};")) break g,
+                        else => {},
+                    } else return error.TestExpectedHydrationGroup;
+                    // Every capture after the pane state, in order, with each
+                    // pane's captures (its pending one last) together.
+                    var targets: [12]usize = undefined;
+                    try testing.expectEqual(1 + 3 * 4, group.members.len);
+                    for (group.members[1..], 0..) |member, i| {
+                        const at = std.mem.lastIndexOf(u8, member, "-t %").?;
+                        targets[i] = try std.fmt.parseInt(usize, member[at + 4 ..], 10);
+                    }
+                    try testing.expectEqualSlices(usize, &.{ 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0 }, &targets);
+                }
+            }).check,
+        },
+    });
+}
+
+test "a hydration recheck fetches the current window's pane first" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try viewer.windows.append(testing.allocator, try testResizeWindow(0, "b7dd,83x44,0,0,0", false));
+    var current = try testResizeWindow(1, "b7de,83x44,0,0,1", true);
+    current.active_pane_id = 1;
+    viewer.windows.append(testing.allocator, current) catch |err| {
+        current.deinit(testing.allocator);
+        return err;
+    };
+    for ([_]usize{ 0, 1 }) |id| {
+        const pane = try testResizePane(&viewer, id, 10, "");
+        pane.phase = .initial_hydrating;
+        pane.awaiting_recheck = true;
+    }
+
+    try viewer.receivedHydrationRecheck("%0\n%1\n");
+    var order: std.ArrayList(usize) = .empty;
+    defer order.deinit(testing.allocator);
+    var it = viewer.command_queue.iterator(.forward);
+    while (it.next()) |queued| {
+        if (queued.command.hydrationPane()) |id| try order.append(testing.allocator, id);
+    }
+    try testing.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 0, 0, 0, 0 }, order.items);
+}
+
+test "hydration order puts the current window's active pane, then its other panes, first" {
+    var background = try testResizeWindow(0, "b7dd,83x44,0,0,0", false);
+    defer background.deinit(testing.allocator);
+    var current = try testResizeWindow(1, "862b,83x44,0,0{27x44,0,0,1,27x44,28,0,4,27x44,56,0,2}", true);
+    defer current.deinit(testing.allocator);
+    current.active_pane_id = 2;
+    var later = try testResizeWindow(2, "b7e0,83x44,0,0,3", false);
+    defer later.deinit(testing.allocator);
+    const windows = [_]Viewer.Window{ background, current, later };
+
+    var ids = [_]usize{ 0, 1, 2, 3, 4 };
+    Viewer.orderForHydration(&windows, &ids);
+    try testing.expectEqualSlices(usize, &.{ 2, 1, 4, 0, 3 }, &ids);
+
+    // An active pane listed for another window doesn't jump ahead.
+    current.active_pane_id = 3;
+    const stale = [_]Viewer.Window{ background, current, later };
+    var others = [_]usize{ 0, 3, 1 };
+    Viewer.orderForHydration(&stale, &others);
+    try testing.expectEqualSlices(usize, &.{ 1, 0, 3 }, &others);
+
+    // With no current window, the order is kept.
+    var unchanged = [_]usize{ 3, 0, 1 };
+    Viewer.orderForHydration(windows[0..1], &unchanged);
+    try testing.expectEqualSlices(usize, &.{ 3, 0, 1 }, &unchanged);
 }
 
 test "zero history limit omits initial history capture" {
