@@ -1882,7 +1882,7 @@ pub const Viewer = struct {
                 if (!self.panes.contains(kv.key_ptr.*)) try added.append(self.alloc, kv.key_ptr.*);
             }
         }
-        try orderForHydration(self.alloc, windows, added.items);
+        orderForHydration(windows, added.items);
         try self.queueHydrationGroup(&panes, added.items);
 
         // Transfer only the bounded UTF-8 suffixes that belong to newly
@@ -1970,38 +1970,30 @@ pub const Viewer = struct {
         return false;
     }
 
-    /// Puts `pane_ids` in hydration order: the current window's active pane,
-    /// then the rest of the current window, then every other pane in the
-    /// order given. Each pane is ranked once.
-    fn orderForHydration(
-        alloc: Allocator,
-        windows: []const Window,
-        pane_ids: []usize,
-    ) Allocator.Error!void {
+    /// Puts `pane_ids` in hydration order, in place: the current window's
+    /// active pane, then the rest of the current window, then every other
+    /// pane, each group in the order given.
+    fn orderForHydration(windows: []const Window, pane_ids: []usize) void {
+        if (pane_ids.len < 2) return;
         const current = for (windows) |window| {
             if (window.is_active) break window;
         } else return;
-        const ranks = try alloc.alloc(u2, pane_ids.len);
-        defer alloc.free(ranks);
-        for (pane_ids, ranks) |id, *rank| {
-            rank.* = if (id == current.active_pane_id)
-                0
-            else if (layoutContains(current.layout, id))
-                1
-            else
-                2;
+        // The current window's panes move to the front, keeping their order.
+        var front: usize = 0;
+        for (0..pane_ids.len) |i| {
+            const id = pane_ids[i];
+            if (!layoutContains(current.layout, id)) continue;
+            std.mem.copyBackwards(usize, pane_ids[front + 1 .. i + 1], pane_ids[front..i]);
+            pane_ids[front] = id;
+            front += 1;
         }
-        const ordered = try alloc.alloc(usize, pane_ids.len);
-        defer alloc.free(ordered);
-        var len: usize = 0;
-        for (0..3) |pass| {
-            for (pane_ids, ranks) |id, rank| {
-                if (rank != pass) continue;
-                ordered[len] = id;
-                len += 1;
-            }
+        // Then its active pane goes first of all.
+        for (pane_ids[0..front], 0..) |id, i| {
+            if (id != current.active_pane_id) continue;
+            std.mem.copyBackwards(usize, pane_ids[1 .. i + 1], pane_ids[0..i]);
+            pane_ids[0] = id;
+            break;
         }
-        @memcpy(pane_ids, ordered);
     }
 
     fn layoutContains(layout: Layout, pane_id: usize) bool {
@@ -3590,7 +3582,7 @@ pub const Viewer = struct {
             if (pane.hydration_refusals >= 2) return error.HydrationFailed;
             try retry.append(self.alloc, kv.key_ptr.*);
         }
-        try orderForHydration(self.alloc, self.windows.items, retry.items);
+        orderForHydration(self.windows.items, retry.items);
         try self.queueHydrationGroup(&self.panes, retry.items);
         for (retry.items) |id| self.panes.get(id).?.awaiting_recheck = false;
     }
@@ -4781,20 +4773,27 @@ test "a hydration recheck fetches the current window's pane first" {
 test "hydration order puts the current window's active pane, then its other panes, first" {
     var background = try testResizeWindow(0, "b7dd,83x44,0,0,0", false);
     defer background.deinit(testing.allocator);
-    var current = try testResizeWindow(1, "9c1f,83x44,0,0{41x44,0,0,1,41x44,42,0,2}", true);
+    var current = try testResizeWindow(1, "862b,83x44,0,0{27x44,0,0,1,27x44,28,0,4,27x44,56,0,2}", true);
     defer current.deinit(testing.allocator);
     current.active_pane_id = 2;
     var later = try testResizeWindow(2, "b7e0,83x44,0,0,3", false);
     defer later.deinit(testing.allocator);
     const windows = [_]Viewer.Window{ background, current, later };
 
-    var ids = [_]usize{ 0, 1, 2, 3 };
-    try Viewer.orderForHydration(testing.allocator, &windows, &ids);
-    try testing.expectEqualSlices(usize, &.{ 2, 1, 0, 3 }, &ids);
+    var ids = [_]usize{ 0, 1, 2, 3, 4 };
+    Viewer.orderForHydration(&windows, &ids);
+    try testing.expectEqualSlices(usize, &.{ 2, 1, 4, 0, 3 }, &ids);
+
+    // An active pane listed for another window doesn't jump ahead.
+    current.active_pane_id = 3;
+    const stale = [_]Viewer.Window{ background, current, later };
+    var others = [_]usize{ 0, 3, 1 };
+    Viewer.orderForHydration(&stale, &others);
+    try testing.expectEqualSlices(usize, &.{ 1, 0, 3 }, &others);
 
     // With no current window, the order is kept.
     var unchanged = [_]usize{ 3, 0, 1 };
-    try Viewer.orderForHydration(testing.allocator, windows[0..1], &unchanged);
+    Viewer.orderForHydration(windows[0..1], &unchanged);
     try testing.expectEqualSlices(usize, &.{ 3, 0, 1 }, &unchanged);
 }
 
