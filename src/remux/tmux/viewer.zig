@@ -1871,7 +1871,9 @@ pub const Viewer = struct {
         // Ensure we can add the windows
         try self.windows.ensureTotalCapacity(self.alloc, windows.len);
 
-        // Hydrate all newly discovered panes in one explicit command group.
+        // Hydrate all newly discovered panes in one explicit command group,
+        // the shown window's first: tmux answers in order down one stream,
+        // and a pane draws only once its own captures are in.
         var added: std.ArrayList(usize) = .empty;
         defer added.deinit(self.alloc);
         {
@@ -1880,6 +1882,7 @@ pub const Viewer = struct {
                 if (!self.panes.contains(kv.key_ptr.*)) try added.append(self.alloc, kv.key_ptr.*);
             }
         }
+        std.sort.insertion(usize, added.items, windows, hydratesBefore);
         try self.queueHydrationGroup(&panes, added.items);
 
         // Transfer only the bounded UTF-8 suffixes that belong to newly
@@ -1965,6 +1968,23 @@ pub const Viewer = struct {
             if (window.is_active) return layoutContains(window.layout, pane_id);
         }
         return false;
+    }
+
+    /// Hydration order within a topology: the current window's active pane,
+    /// then the rest of the current window, then every other pane in the
+    /// order the topology lists them (the sort is stable).
+    fn hydrationRank(windows: []const Window, pane_id: usize) u2 {
+        for (windows) |window| {
+            if (!window.is_active) continue;
+            if (window.active_pane_id == pane_id) return 0;
+            if (layoutContains(window.layout, pane_id)) return 1;
+            break;
+        }
+        return 2;
+    }
+
+    fn hydratesBefore(windows: []const Window, a: usize, b: usize) bool {
+        return hydrationRank(windows, a) < hydrationRank(windows, b);
     }
 
     fn layoutContains(layout: Layout, pane_id: usize) bool {
@@ -4661,6 +4681,49 @@ test "unsupported tmux exits before topology hydration" {
                     try testing.expectEqual(1, actions.len);
                     try testing.expectEqual(State.defunct, v.state);
                     try testing.expectEqualStrings("", v.tmux_version);
+                }
+            }).check,
+        },
+    });
+}
+
+test "first hydration fetches the current window's active pane first" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // The current window is listed last and is split; its active pane, %2,
+    // is the second leaf of its layout.
+    const split = "9c1f,83x44,0,0{41x44,0,0,1,41x44,42,0,2}";
+    try testViewer(&viewer, &.{
+        .{ .input = .handshake_ok },
+        .{
+            .input = .{ .tmux = .{ .session_changed = .{
+                .id = 1,
+                .name = "order",
+            } } },
+            .contains_command = "display-message",
+        },
+        .{
+            .input = .{ .tmux = .{ .block_end = testClientBlock("3.5a") } },
+        },
+        .{
+            .input = .{ .tmux = .{
+                .block_end = testClientBlock(
+                    "$1 @0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell\n" ++
+                        "$1 @1 1 %2 83 44 " ++ split ++ " " ++ split ++ " work",
+                ),
+            } },
+            .check_command = (struct {
+                fn check(_: *Viewer, command: []const u8) anyerror!void {
+                    try testing.expect(std.mem.startsWith(u8, command, "list-panes -s"));
+                    const active = std.mem.indexOf(u8, command, "-t %2 ").?;
+                    const sibling = std.mem.indexOf(u8, command, "-t %1 ").?;
+                    const other = std.mem.indexOf(u8, command, "-t %0 ").?;
+                    try testing.expect(active < sibling);
+                    try testing.expect(sibling < other);
+                    // Each pane's captures stay together.
+                    try testing.expect(std.mem.lastIndexOf(u8, command, "-t %2 ").? < sibling);
+                    try testing.expect(std.mem.lastIndexOf(u8, command, "-t %1 ").? < other);
                 }
             }).check,
         },
