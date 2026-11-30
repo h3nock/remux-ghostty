@@ -10,6 +10,8 @@ const stream_terminal = @import("../terminal/stream_terminal.zig");
 const TerminalStream = stream_terminal.Stream;
 const Handler = stream_terminal.Handler;
 const size_report = @import("../terminal/size_report.zig");
+const Terminal = @import("../terminal/Terminal.zig");
+const build_options = @import("terminal_options");
 
 pub const Result = enum(c_int) {
     ok,
@@ -22,9 +24,13 @@ pub const Config = extern struct {
     columns: u16 = 80,
     rows: u16 = 24,
     max_scrollback: usize = 10_000,
+    /// Whether the terminal takes kitty graphics. Off, it keeps no images and
+    /// answers no image query, as a terminal without the protocol does.
+    kitty_graphics: bool = true,
     /// Called with the bytes the terminal writes back to the program by
-    /// itself: answers to queries, mode 2048 size reports and kitty graphics
-    /// replies. Without it the terminal answers nothing.
+    /// itself: answers to the queries the program sends it, mode 2048 size
+    /// reports and, with kitty graphics on, image replies. Without it the
+    /// terminal answers nothing.
     write: ?WriteFn = null,
     userdata: ?*anyopaque = null,
 };
@@ -58,11 +64,13 @@ pub const Producer = struct {
         const self = try alloc.create(Producer);
         errdefer alloc.destroy(self);
 
-        const terminal = try SharedTerminal.init(global.io(), alloc, .{
+        var options: Terminal.Options = .{
             .cols = config.columns,
             .rows = config.rows,
             .max_scrollback_bytes = config.max_scrollback,
-        });
+        };
+        if (!config.kitty_graphics) options.kitty_image_storage_limit = 0;
+        const terminal = try SharedTerminal.init(global.io(), alloc, options);
         errdefer terminal.release();
 
         self.* = .{
@@ -166,12 +174,23 @@ pub const Producer = struct {
         cell_height_px: u32,
     ) Result {
         if (self.poisoned) return .semantic_failure;
-        // Through the stream's handler, which writes the mode 2048 report.
-        self.stream.handler.resize(.{
+        const terminal = &self.terminal.terminal;
+        const size: Terminal.Resize = .{
             .cols = columns,
             .rows = rows,
             .cell_size_px = .{ .width = cell_width_px, .height = cell_height_px },
-        }) catch |err| switch (err) {
+        };
+        // A change goes through the stream's handler, which writes the mode 2048
+        // report. The same grid and cell size tells the program nothing new.
+        const same_cell = if (self.cell_size) |cell|
+            cell.width == cell_width_px and cell.height == cell_height_px
+        else
+            false;
+        const unchanged = same_cell and terminal.cols == columns and terminal.rows == rows;
+        (if (unchanged)
+            terminal.resize(terminal.gpa(), size)
+        else
+            self.stream.handler.resize(size)) catch |err| switch (err) {
             // Rejected before any terminal state changes.
             error.InvalidValue => return .invalid_input,
             // The grid may not match the requested size, so later input
@@ -989,4 +1008,46 @@ test "terminal producer writes nothing once poisoned" {
     try testing.expectEqual(Result.semantic_failure, producer.feed("\x1B[?2048$p"));
     try testing.expectEqual(Result.semantic_failure, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
     try testing.expectEqual(@as(usize, 0), recorder.calls);
+}
+
+test "terminal producer answers an image query by default" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\"));
+    try testing.expectEqualStrings("\x1b_Gi=1;OK\x1b\\", recorder.bytes.items);
+}
+
+test "terminal producer without kitty graphics answers no image query" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    var config = recorder.config();
+    config.kitty_graphics = false;
+    const producer = try newProducer(config);
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\"));
+    try testing.expectEqual(@as(usize, 0), recorder.calls);
+}
+
+test "terminal producer reports no size for a resize to the same size" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048h"));
+    recorder.clear();
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(@as(usize, 0), recorder.calls);
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 10, 20));
+    try testing.expectEqualStrings("\x1B[48;24;80;480;800t", recorder.bytes.items);
 }

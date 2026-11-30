@@ -1455,8 +1455,8 @@ typedef enum {
 } ghostty_terminal_producer_result_e;
 
 // Receives the bytes a producer's terminal writes back to the program by
-// itself: answers to queries, mode 2048 size reports and kitty graphics
-// replies. It runs only during ghostty_terminal_producer_feed, _resize and
+// itself: answers to the queries the program sends it, mode 2048 size reports
+// and, with kitty graphics on, image replies. It runs only during ghostty_terminal_producer_feed, _resize and
 // _resize_and_feed, under the terminal's lock, so it must not call back into
 // the producer or a surface on its terminal. The bytes are borrowed for the
 // call.
@@ -1468,6 +1468,9 @@ typedef struct {
   uint16_t columns;
   uint16_t rows;
   size_t max_scrollback;
+  // Whether the terminal takes kitty graphics. Off, it keeps no images and
+  // answers no image query, as a terminal without the protocol does.
+  bool kitty_graphics;
   // Optional. Without it the terminal answers nothing. With it, size reports
   // use the cell size of the last resize and are not sent before one.
   ghostty_terminal_producer_write_cb write;
@@ -1604,7 +1607,7 @@ typedef struct {
 } ghostty_terminal_surface_config_s;
 
 // Returns the default producer configuration: 80 columns, 24 rows, 10,000
-// bytes of scrollback and no write callback. Zero max_scrollback disables
+// bytes of scrollback, kitty graphics on and no write callback. Zero max_scrollback disables
 // scrollback.
 GHOSTTY_API ghostty_terminal_producer_config_s
 ghostty_terminal_producer_config_new(void);
@@ -1643,8 +1646,8 @@ GHOSTTY_API ghostty_terminal_producer_result_e ghostty_terminal_producer_feed(
 // rejected without changing the terminal. A same-size call still applies the
 // cell pixel size. The terminal's usual resize effects apply: synchronized
 // output ends, and a change of rows or columns resets the scroll region. The host keeps any live surface
-// in step with the new size. With mode 2048 on, the new size is reported
-// through the write callback. An allocation failure poisons the producer
+// in step with the new size. With mode 2048 on, a new grid or cell size is
+// reported through the write callback. An allocation failure poisons the producer
 // (SEMANTIC_FAILURE).
 GHOSTTY_API ghostty_terminal_producer_result_e ghostty_terminal_producer_resize(
     ghostty_terminal_producer_t,
