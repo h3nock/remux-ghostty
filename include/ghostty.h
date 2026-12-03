@@ -1360,10 +1360,24 @@ typedef struct {
 typedef struct {
   uint64_t id;
   uint64_t window_id;
+  // The pane's cell in its window's layout: where the pane is, among the
+  // window's other panes. Not the size of its terminal.
   size_t x;
   size_t y;
   size_t width;
   size_t height;
+  // The pane's terminal: tmux's own rectangle for the pane, in the cells of
+  // what the window shows. It is smaller than the pane's cell where tmux
+  // keeps part of the cell for itself: a row for a pane-border-status line,
+  // which moves the terminal down a row when it is at the top, and columns
+  // for a scrollbar, which move it right when the scrollbar is on the left.
+  // For the pane a zoomed window shows it is in the window, not in the
+  // pane's cell. A view of the terminal is placed at terminal_x, terminal_y
+  // and sized for columns by rows. A topology follows every change of it.
+  size_t terminal_x;
+  size_t terminal_y;
+  size_t columns;
+  size_t rows;
   ghostty_tmux_pane_phase_e phase;
   // Borrowed for the duration of the topology visitor callback.
   ghostty_tmux_bytes_s current_command;

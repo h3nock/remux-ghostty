@@ -29,6 +29,11 @@ pub const Sample = struct {
     pane_id: usize,
     width: usize,
     height: usize,
+
+    /// The pane's top-left cell in its window (`pane_left`, `pane_top`).
+    left: isize,
+    top: isize,
+
     cursor_x: usize,
     cursor_y: usize,
     history: usize,
@@ -496,6 +501,8 @@ fn testSample(height: usize, cursor_y: usize, history: usize) Sample {
         .pane_id = 0,
         .width = 20,
         .height = height,
+        .left = 0,
+        .top = 0,
         .cursor_x = 0,
         .cursor_y = cursor_y,
         .history = history,
