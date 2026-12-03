@@ -10,6 +10,7 @@ const stream_terminal = @import("../terminal/stream_terminal.zig");
 const TerminalStream = stream_terminal.Stream;
 const Handler = stream_terminal.Handler;
 const size_report = @import("../terminal/size_report.zig");
+const Terminal = @import("../terminal/Terminal.zig");
 const build_options = @import("terminal_options");
 
 pub const Result = enum(c_int) {
