@@ -10,7 +10,6 @@ const stream_terminal = @import("../terminal/stream_terminal.zig");
 const TerminalStream = stream_terminal.Stream;
 const Handler = stream_terminal.Handler;
 const size_report = @import("../terminal/size_report.zig");
-const Terminal = @import("../terminal/Terminal.zig");
 const build_options = @import("terminal_options");
 
 pub const Result = enum(c_int) {
@@ -64,13 +63,11 @@ pub const Producer = struct {
         const self = try alloc.create(Producer);
         errdefer alloc.destroy(self);
 
-        var options: Terminal.Options = .{
+        const terminal = try SharedTerminal.init(global.io(), alloc, .{
             .cols = config.columns,
             .rows = config.rows,
             .max_scrollback_bytes = config.max_scrollback,
-        };
-        if (!config.kitty_graphics) options.kitty_image_storage_limit = 0;
-        const terminal = try SharedTerminal.init(global.io(), alloc, options);
+        });
         errdefer terminal.release();
 
         self.* = .{
@@ -80,6 +77,9 @@ pub const Producer = struct {
             .write = config.write,
             .userdata = config.userdata,
         };
+        // Off, an image command is dropped as its bytes arrive: none of it is
+        // buffered, decoded or answered.
+        if (!config.kitty_graphics) self.stream.handler.apc_handler.enable(.kitty, false);
         // Without a host to write to, the stream stays read-only.
         if (config.write != null) {
             self.stream.handler.effects.write_pty = &writeTrampoline;
@@ -1033,6 +1033,17 @@ test "terminal producer without kitty graphics answers no image query" {
 
     try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=q,t=d,f=24,i=31,s=1,v=1;AAAA\x1b\\"));
     try testing.expectEqual(@as(usize, 0), recorder.calls);
+}
+
+test "terminal producer without kitty graphics holds none of an image command" {
+    const testing = std.testing;
+    var config: Config = .{};
+    config.kitty_graphics = false;
+    const producer = try newProducer(config);
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=t,f=24,i=31,s=1,v=1;AAAA"));
+    try testing.expect(producer.stream.handler.apc_handler.state == .ignore);
 }
 
 test "terminal producer reports no size for a resize to the same size" {
