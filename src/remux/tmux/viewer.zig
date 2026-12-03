@@ -299,6 +299,10 @@ pub const Viewer = struct {
     /// asked for since. Each group's samples bracket exactly one tmux
     /// resize.
     resize_inflight: ?ResizeInflight = null,
+
+    /// A pane's rectangle isn't the one the host was last told
+    /// (`takePaneRectChanges`).
+    rects_changed: bool = false,
     resize_pending: ?ClientSize = null,
 
     /// The resize sent behind `resize_inflight` in the same write: a window
@@ -536,6 +540,12 @@ pub const Viewer = struct {
         layout: Layout,
         visible_layout: Layout,
 
+        /// The edge where tmux draws the window's pane status lines
+        /// (`pane-border-status`), as the panes' sizes last showed it.
+        pane_status: PaneStatus = .none,
+
+        pub const PaneStatus = enum { none, top, bottom };
+
         pub fn deinit(self: *Window, alloc: Allocator) void {
             if (self.name.len > 0) alloc.free(self.name);
             self.layout_arena.promote(alloc).deinit();
@@ -543,6 +553,7 @@ pub const Viewer = struct {
     };
 
     pub const Pane = struct {
+        alloc: Allocator,
         terminal_owner: *SharedTerminal,
         stream: TerminalStream,
         current_command: []const u8 = "",
@@ -608,6 +619,36 @@ pub const Viewer = struct {
         /// sent, and can't follow it exactly.
         layout_cols: size.CellCountInt = 0,
         layout_rows: size.CellCountInt = 0,
+
+        /// The pane's cell in the layout that last sized it.
+        cell: Cell = .{},
+
+        /// Where the pane's terminal is in its cell: computed from the
+        /// layout when it changes, and tmux's own once a reply has it.
+        inset: Inset = .{},
+
+        /// The scrollbar tmux keeps part of the cell for while the program
+        /// shows its normal screen (`pane-scrollbars`), as tmux's place for
+        /// the pane last showed it. None for a pane whose option is off.
+        /// Null for one whose option may give it a scrollbar, until tmux has
+        /// reported its place with its normal screen showing.
+        bar: ?Bar = null,
+
+        /// The pane's `alternate-screen` option in its last state from tmux.
+        /// With it off tmux stays on the normal screen, at the normal
+        /// screen's size, when the program asks for the alternate one.
+        alternate_screen: bool = true,
+
+        /// Whether the mirror showed the alternate screen when
+        /// `unlockTerminal` last ran.
+        shows_alternate: bool = false,
+
+        /// The mirror's grid, as `unlockTerminal` last found it.
+        grid: Grid,
+
+        /// The rectangle the host was last told
+        /// (`Viewer.takePaneRectChanges`).
+        reported: Rect = .{},
 
         /// See `PaneChange.render_hold_generation`.
         render_hold_generation: u64 = 0,
@@ -686,8 +727,10 @@ pub const Viewer = struct {
             errdefer terminal_owner.release();
 
             self.* = .{
+                .alloc = alloc,
                 .terminal_owner = terminal_owner,
                 .stream = terminalStream(&terminal_owner.terminal),
+                .grid = .{ .columns = terminal_opts.cols, .rows = terminal_opts.rows },
             };
             return self;
         }
@@ -699,7 +742,51 @@ pub const Viewer = struct {
         fn terminalStream(terminal: *Terminal) TerminalStream {
             var stream = terminal.vtStream();
             stream.handler.effects.render_hold = &renderHold;
+            stream.handler.effects.screen_switched = &screenSwitched;
             return stream;
+        }
+
+        /// The mirror switched screens. tmux shows a scrollbar beside the
+        /// normal screen only, and resizes the pane as it parses the
+        /// program's switch, so the bytes after it are drawn for the new
+        /// width. The mirror takes that width here, before it parses them.
+        fn screenSwitched(handler: *TerminalStream.Handler, cause: TerminalStream.Handler.ScreenSwitch) void {
+            const stream: *TerminalStream = @fieldParentPtr("handler", handler);
+            const pane: *Pane = @fieldParentPtr("stream", stream);
+            switch (cause) {
+                .mode => {},
+
+                // tmux's reset leaves a pane on its alternate screen, with
+                // the normal screen and its history kept for the program's
+                // return. The mirror's reset has dropped them, so the pane
+                // is loaded from tmux again.
+                .reset => {
+                    pane.stale = true;
+                    return;
+                },
+            }
+
+            // tmux passes the request on without switching, and the pane
+            // keeps its size.
+            if (!pane.alternate_screen) return;
+
+            const t = &pane.terminal_owner.terminal;
+            const alternate = t.screens.active_key == .alternate;
+            const bar = pane.bar orelse {
+                // The pane's option may give it a scrollbar, and it has only
+                // been seen on its alternate screen, which shows none.
+                // Leaving the alternate screen recaptures the pane, and
+                // that measures it.
+                if (!alternate) pane.primary_stale = true;
+                return;
+            };
+            if (bar.columns == 0 or pane.cell.columns == 0) return;
+            const columns = paneColumns(pane.cell.columns, bar, alternate);
+            if (columns.count != t.cols) {
+                t.resize(pane.alloc, .{ .cols = columns.count, .rows = t.rows }) catch return;
+                pane.layout_cols = columns.count;
+            }
+            pane.inset.left = columns.left;
         }
 
         fn renderHold(handler: *TerminalStream.Handler, held: bool) void {
@@ -724,6 +811,84 @@ pub const Viewer = struct {
             self.stream.nextSlice(rest);
         }
 
+        /// The grid of a pane's terminal. It is tmux's own size for the
+        /// pane, as tmux's state and resizes give it to the mirror, and not
+        /// the size of the pane's layout cell: tmux keeps part of a cell for
+        /// itself where it draws a pane-border-status line or a scrollbar,
+        /// and a zoomed pane has the window's size.
+        pub const Grid = struct {
+            columns: size.CellCountInt = 0,
+            rows: size.CellCountInt = 0,
+        };
+
+        /// A pane's cell in what its window shows: its place in the window's
+        /// layout, or the whole window for the pane a zoomed window shows.
+        /// `at_top` and `at_bottom` say whether the cell reaches those edges.
+        pub const Cell = struct {
+            x: usize = 0,
+            y: usize = 0,
+            columns: size.CellCountInt = 0,
+            rows: size.CellCountInt = 0,
+            at_top: bool = false,
+            at_bottom: bool = false,
+        };
+
+        /// Where a pane's terminal starts in its cell: the columns tmux
+        /// keeps left of it (a scrollbar on the left) and the rows above it
+        /// (a pane status line at the top).
+        pub const Inset = struct {
+            left: size.CellCountInt = 0,
+            top: size.CellCountInt = 0,
+        };
+
+        /// A pane's scrollbar: the columns it takes with its padding, and
+        /// the side of the pane it is on.
+        pub const Bar = struct {
+            columns: size.CellCountInt = 0,
+            left: bool = false,
+        };
+
+        /// A pane's terminal in what its window shows, which the host places
+        /// and sizes the pane's view for.
+        pub const Rect = struct {
+            x: usize = 0,
+            y: usize = 0,
+            columns: size.CellCountInt = 0,
+            rows: size.CellCountInt = 0,
+        };
+
+        pub fn rect(self: *const Pane) Rect {
+            return .{
+                .x = self.cell.x + self.inset.left,
+                .y = self.cell.y + self.inset.top,
+                .columns = self.grid.columns,
+                .rows = self.grid.rows,
+            };
+        }
+
+        /// Whether tmux has the pane on its alternate screen.
+        fn onAlternate(self: *const Pane) bool {
+            return switch (self.phase) {
+                .live => self.shows_alternate and self.alternate_screen,
+                .initial_hydrating, .refresh_pausing, .refreshing => self.active_screen == .alternate,
+            };
+        }
+
+        /// Lock the pane's mirror. The Viewer reaches the mirror only between
+        /// this and `unlockTerminal`, which is what keeps `grid` the mirror's.
+        fn lockTerminal(self: *Pane) *Terminal {
+            const owner = self.terminal_owner;
+            owner.mutex.lockUncancelable(owner.terminal.io());
+            return &owner.terminal;
+        }
+
+        fn unlockTerminal(self: *Pane) void {
+            const owner = self.terminal_owner;
+            self.grid = .{ .columns = owner.terminal.cols, .rows = owner.terminal.rows };
+            self.shows_alternate = owner.terminal.screens.active_key == .alternate;
+            owner.mutex.unlock(owner.terminal.io());
+        }
+
         /// The pane's report for a `pane_changed` action. The caller holds
         /// the pane's terminal lock.
         fn changeLocked(self: *const Pane, pane_id: usize) PaneChange {
@@ -734,20 +899,18 @@ pub const Viewer = struct {
             };
         }
 
-        fn change(self: *const Pane, pane_id: usize) PaneChange {
-            const owner = self.terminal_owner;
-            owner.mutex.lockUncancelable(owner.terminal.io());
-            defer owner.mutex.unlock(owner.terminal.io());
+        fn change(self: *Pane, pane_id: usize) PaneChange {
+            _ = self.lockTerminal();
+            defer self.unlockTerminal();
             return self.changeLocked(pane_id);
         }
 
         /// End the pane's render hold, as a terminal's process runtime does
         /// when its timeout expires. Ending no hold changes nothing.
         pub fn endRenderHold(self: *Pane) void {
-            const owner = self.terminal_owner;
-            owner.mutex.lockUncancelable(owner.terminal.io());
-            defer owner.mutex.unlock(owner.terminal.io());
-            owner.terminal.modes.set(.synchronized_output, false);
+            const t = self.lockTerminal();
+            defer self.unlockTerminal();
+            t.modes.set(.synchronized_output, false);
         }
 
         /// Retain the pane's canonical terminal for use beyond this Pane's
@@ -1250,11 +1413,17 @@ pub const Viewer = struct {
         // Developer note: this function must never return an error. If
         // an error occurs we must go into a defunct state or some other
         // state to gracefully handle it.
-        return switch (input) {
+        const actions = switch (input) {
             .handshake_ok => self.nextHandshakeOk(),
             .command_complete => |completion| self.nextCommandCompletion(completion),
             .tmux => self.nextTmux(input.tmux),
         };
+
+        // Output reaches one pane, whose rectangle `receivedOutput` has
+        // checked. Any other input can move any pane.
+        const is_output = input == .tmux and input.tmux == .output;
+        if (!is_output) for (self.panes.values()) |pane| self.noteRect(pane);
+        return actions;
     }
 
     fn nextHandshakeOk(self: *Viewer) []const Action {
@@ -1832,6 +2001,8 @@ pub const Viewer = struct {
             const visible_pane: ?PaneGeometry = if (window.is_zoomed) switch (window.visible_layout.content) {
                 .pane => |id| .{
                     .id = id,
+                    .x = window.visible_layout.x,
+                    .y = window.visible_layout.y,
                     .width = window.visible_layout.width,
                     .height = window.visible_layout.height,
                 },
@@ -1844,6 +2015,8 @@ pub const Viewer = struct {
                 &self.panes,
                 &panes,
                 window.layout,
+                &window.layout,
+                window.pane_status,
                 self.options.max_scrollback,
                 fresh.contains(window.id),
                 visible_pane,
@@ -1929,15 +2102,33 @@ pub const Viewer = struct {
         if (self.resize_inflight != null) return;
         for (self.panes.values()) |pane| {
             if (pane.phase != .live or pane.layout_cols == 0) continue;
-            const owner = pane.terminal_owner;
-            owner.mutex.lockUncancelable(owner.terminal.io());
-            defer owner.mutex.unlock(owner.terminal.io());
-            const t = &owner.terminal;
+            const t = pane.lockTerminal();
+            defer pane.unlockTerminal();
             if (t.cols == pane.layout_cols and t.rows == pane.layout_rows) continue;
             try t.resize(self.alloc, .{ .cols = pane.layout_cols, .rows = pane.layout_rows });
             pane.stale = true;
             if (t.screens.active_key == .alternate) pane.primary_stale = true;
         }
+    }
+
+    fn noteRect(self: *Viewer, pane: *const Pane) void {
+        if (!std.meta.eql(pane.rect(), pane.reported)) self.rects_changed = true;
+    }
+
+    /// Whether a pane's rectangle differs from the one the host was last
+    /// told, which this call makes the rectangles now. The caller sends the
+    /// host a topology if none it sent since the change carries them.
+    pub fn takePaneRectChanges(self: *Viewer) bool {
+        if (!self.rects_changed) return false;
+        self.markRectsReported();
+        return true;
+    }
+
+    /// The host is being sent a topology, which carries every pane's
+    /// rectangle.
+    pub fn markRectsReported(self: *Viewer) void {
+        for (self.panes.values()) |pane| pane.reported = pane.rect();
+        self.rects_changed = false;
     }
 
     fn recaptureStaleShownPanes(self: *Viewer) Allocator.Error!void {
@@ -2004,8 +2195,10 @@ pub const Viewer = struct {
             };
             try samples.append(alloc, .{
                 .pane_id = data.pane_id,
-                .width = data.pane_width,
-                .height = data.pane_height,
+                .width = screenCells(data.pane_width),
+                .height = screenCells(data.pane_height),
+                .left = data.pane_left,
+                .top = data.pane_top,
                 .cursor_x = data.cursor_x,
                 .cursor_y = data.cursor_y,
                 .history = data.history_size,
@@ -2073,9 +2266,14 @@ pub const Viewer = struct {
                 return error.InvalidPaneGeometry;
             const rows = std.math.cast(size.CellCountInt, after.height) orelse
                 return error.InvalidPaneGeometry;
-            if (cols == 0 or rows == 0) return error.InvalidPaneGeometry;
             pane.layout_cols = cols;
             pane.layout_rows = rows;
+            self.measurePlace(after.pane_id, pane, .{
+                .left = after.left,
+                .top = after.top,
+                .grid = .{ .columns = cols, .rows = rows },
+                .alternate = after.alternate,
+            });
 
             const before = for (inflight.before) |sample| {
                 if (sample.pane_id == after.pane_id) break sample;
@@ -2099,10 +2297,9 @@ pub const Viewer = struct {
                 .mismatch => {
                     // Keep the geometry current; the contents are recaptured
                     // once the pane is shown.
-                    const owner = pane.terminal_owner;
-                    owner.mutex.lockUncancelable(owner.terminal.io());
-                    defer owner.mutex.unlock(owner.terminal.io());
-                    try owner.terminal.resize(self.alloc, .{ .cols = cols, .rows = rows });
+                    const t = pane.lockTerminal();
+                    defer pane.unlockTerminal();
+                    try t.resize(self.alloc, .{ .cols = cols, .rows = rows });
                     pane.stale = true;
                     try actions.append(arena_alloc, .{
                         .pane_changed = pane.changeLocked(after.pane_id),
@@ -2131,10 +2328,8 @@ pub const Viewer = struct {
         if (p.len == 0) return .unchanged;
         if (pane.stale or reordered) return .mismatch;
 
-        const owner = pane.terminal_owner;
-        owner.mutex.lockUncancelable(owner.terminal.io());
-        defer owner.mutex.unlock(owner.terminal.io());
-        const t = &owner.terminal;
+        const t = pane.lockTerminal();
+        defer pane.unlockTerminal();
 
         // The mirror must be where tmux was when the resize ran.
         if (t.cols != before.width or t.rows != before.height) return .mismatch;
@@ -2170,10 +2365,8 @@ pub const Viewer = struct {
         if (after.cursor_y >= after.height or after.cursor_x > after.width) return .mismatch;
         const rows: size.CellCountInt = @intCast(after.height);
 
-        const owner = pane.terminal_owner;
-        owner.mutex.lockUncancelable(owner.terminal.io());
-        defer owner.mutex.unlock(owner.terminal.io());
-        const t = &owner.terminal;
+        const t = pane.lockTerminal();
+        defer pane.unlockTerminal();
 
         // The mirror must be where tmux was when the resize ran.
         if (t.cols != before.width or t.rows != before.height) return .mismatch;
@@ -2771,6 +2964,9 @@ pub const Viewer = struct {
             .layout_arena = arena.state,
             .layout = layout,
             .visible_layout = visible_layout,
+            .pane_status = for (self.windows.items) |window| {
+                if (window.id == data.window_id) break window.pane_status;
+            } else .none,
         });
     }
 
@@ -2817,10 +3013,9 @@ pub const Viewer = struct {
                 continue;
             }
 
-            const terminal_owner = pane.terminal_owner;
-            terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
-            defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-            try self.hydratePaneState(pane, &terminal_owner.terminal, data);
+            const t = pane.lockTerminal();
+            defer pane.unlockTerminal();
+            try self.hydratePaneState(pane, t, data);
         }
 
         return metadata_changed;
@@ -2835,15 +3030,25 @@ pub const Viewer = struct {
     ) !void {
         const cols = std.math.cast(
             size.CellCountInt,
-            data.pane_width,
+            screenCells(data.pane_width),
         ) orelse return error.InvalidPaneGeometry;
         const rows = std.math.cast(
             size.CellCountInt,
-            data.pane_height,
+            screenCells(data.pane_height),
         ) orelse return error.InvalidPaneGeometry;
-        if (cols == 0 or rows == 0) return error.InvalidPaneGeometry;
         pane.layout_cols = cols;
         pane.layout_rows = rows;
+        pane.alternate_screen = data.alternate_screen;
+
+        // A pane on its alternate screen shows no scrollbar to measure, and
+        // one whose option is off has none on either screen.
+        if (!data.pane_scrollbars) pane.bar = .{};
+        self.measurePlace(data.pane_id, pane, .{
+            .left = data.pane_left,
+            .top = data.pane_top,
+            .grid = .{ .columns = cols, .rows = rows },
+            .alternate = data.alternate_on,
+        });
 
         if (pane.phase == .refreshing) {
             // Replace only content that the snapshots reconstruct. A DEC
@@ -3105,10 +3310,9 @@ pub const Viewer = struct {
             return;
         };
         if (pane.phase == .refreshing) return pane.snapshot.keep(self.alloc, .history, content);
-        const terminal_owner = pane.terminal_owner;
-        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
-        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-        try hydratePaneHistory(pane, &terminal_owner.terminal, content);
+        const t = pane.lockTerminal();
+        defer pane.unlockTerminal();
+        try hydratePaneHistory(pane, t, content);
     }
 
     fn hydratePaneHistory(pane: *const Pane, t: *Terminal, content: []const u8) !void {
@@ -3153,10 +3357,9 @@ pub const Viewer = struct {
             return;
         };
         if (pane.phase == .refreshing) return pane.snapshot.keep(self.alloc, .saved_visible, content);
-        const terminal_owner = pane.terminal_owner;
-        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
-        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-        try hydratePaneSavedVisible(pane, &terminal_owner.terminal, content);
+        const t = pane.lockTerminal();
+        defer pane.unlockTerminal();
+        try hydratePaneSavedVisible(pane, t, content);
     }
 
     fn hydratePaneSavedVisible(pane: *Pane, t: *Terminal, content: []const u8) !void {
@@ -3176,10 +3379,9 @@ pub const Viewer = struct {
             return;
         };
         if (pane.phase == .refreshing) return pane.snapshot.keep(self.alloc, .visible, content);
-        const terminal_owner = pane.terminal_owner;
-        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
-        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-        try hydrateScreen(&terminal_owner.terminal, pane.active_screen, content);
+        const t = pane.lockTerminal();
+        defer pane.unlockTerminal();
+        try hydrateScreen(t, pane.active_screen, content);
     }
 
     fn hydrateScreen(
@@ -3210,13 +3412,33 @@ pub const Viewer = struct {
             return false;
         };
 
-        const terminal_owner = pane.terminal_owner;
-        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
-        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-        const t = &terminal_owner.terminal;
+        const t = pane.lockTerminal();
+        defer pane.unlockTerminal();
         if (pane.phase == .refreshing) try self.hydrateSnapshot(pane, t);
 
-        Pane.restoreCursor(t.screens.get(.primary).?, pane.saved_primary_cursor);
+        const primary = t.screens.get(.primary).?;
+        Pane.restoreCursor(primary, pane.saved_primary_cursor);
+        if (pane.active_screen == .alternate) {
+            // A program that leaves the alternate screen by mode 1049 has
+            // its cursor put back where it was on the normal screen: by tmux
+            // from the place it saved, and by the mirror from the normal
+            // screen's saved cursor. A mirror that saw the program enter has
+            // the attributes saved with it, which tmux's state doesn't carry.
+            if (pane.saved_primary_cursor) |saved| {
+                if (primary.saved_cursor) |*cursor| {
+                    cursor.x = saved.x;
+                    cursor.y = saved.y;
+                } else primary.saved_cursor = .{
+                    .x = saved.x,
+                    .y = saved.y,
+                    .style = .{},
+                    .protected = false,
+                    .pending_wrap = false,
+                    .origin = false,
+                    .charset = .{},
+                };
+            }
+        }
         _ = try t.switchScreen(pane.active_screen);
         Pane.restoreCursor(t.screens.active, pane.cursor);
 
@@ -3325,26 +3547,164 @@ pub const Viewer = struct {
                 break :refreshing null;
             },
             .live => live: {
-                const owner = pane.terminal_owner;
-                owner.mutex.lockUncancelable(owner.terminal.io());
-                defer owner.mutex.unlock(owner.terminal.io());
-                pane.nextOutput(data);
-                const left_alternate = pane.primary_stale and
-                    owner.terminal.screens.active_key == .primary;
-                if (left_alternate) {
-                    pane.primary_stale = false;
-                    pane.stale = true;
-                }
-                break :live .{
-                    .change = pane.changeLocked(out.pane_id),
-                    .recapture = left_alternate,
+                const result: OutputResult = result: {
+                    const t = pane.lockTerminal();
+                    defer pane.unlockTerminal();
+                    const was_stale = pane.stale;
+                    pane.nextOutput(data);
+                    if (pane.primary_stale and t.screens.active_key == .primary) {
+                        pane.primary_stale = false;
+                        pane.stale = true;
+                    }
+                    break :result .{
+                        .change = pane.changeLocked(out.pane_id),
+                        // The output left the alternate screen for a normal
+                        // screen the mirror can't hold, or reset the terminal
+                        // on it (`Pane.screenSwitched`).
+                        .recapture = pane.stale and !was_stale,
+                    };
                 };
+
+                // A switch between screens moves a pane that has a scrollbar.
+                self.noteRect(pane);
+                break :live result;
+            },
+        };
+    }
+
+    const Place = struct {
+        inset: Pane.Inset,
+        grid: Pane.Grid,
+    };
+
+    /// Where tmux puts a pane's terminal in `cell`, without asking tmux. tmux
+    /// takes a row from the panes at the edge where it draws pane status
+    /// lines, and a scrollbar's columns from a pane whose program shows its
+    /// normal screen (`layout_fix_panes` in tmux's layout.c, from 3.1 to
+    /// 3.8). A cell with one row keeps it for the pane's screen, though
+    /// tmux counts the pane no rows there before 3.8 (`screenCells`).
+    /// `status` and `bar` are measured from tmux's own replies
+    /// (`measurePlace`), so this needs no option names and no version table;
+    /// a reply that disagrees corrects the mirror as any outside resize does.
+    fn panePlace(
+        cell: Pane.Cell,
+        status: Window.PaneStatus,
+        bar: Pane.Bar,
+        alternate: bool,
+    ) Place {
+        const top = status == .top and cell.at_top;
+        const status_row = top or (status == .bottom and cell.at_bottom);
+        const columns = paneColumns(cell.columns, bar, alternate);
+        return .{
+            // tmux moves the pane below a top status line even where the
+            // cell has no row to give.
+            .inset = .{ .left = columns.left, .top = @intFromBool(top) },
+            .grid = .{
+                .columns = columns.count,
+                .rows = if (status_row and cell.rows > 1) cell.rows - 1 else cell.rows,
+            },
+        };
+    }
+
+    const Columns = struct {
+        left: size.CellCountInt,
+        count: size.CellCountInt,
+    };
+
+    /// The columns of a pane's terminal in a cell `cell_columns` wide, and
+    /// the columns tmux keeps left of it. A cell too narrow for the
+    /// scrollbar leaves the pane one column.
+    fn paneColumns(cell_columns: size.CellCountInt, bar: Pane.Bar, alternate: bool) Columns {
+        if (alternate or bar.columns == 0) return .{ .left = 0, .count = cell_columns };
+        const count = if (cell_columns > bar.columns) cell_columns - bar.columns else 1;
+        return .{ .left = if (bar.left) cell_columns - count else 0, .count = count };
+    }
+
+    /// The rows or columns of a pane's screen for the count tmux reports for
+    /// the pane. tmux reports no rows for a pane whose cell has one row that
+    /// a pane status line takes (before 3.8, `layout_fix_panes`), but a
+    /// pane's screen never has less than one row and column
+    /// (`screen_resize`), and that screen is what the mirror holds.
+    fn screenCells(reported: usize) usize {
+        return @max(1, reported);
+    }
+
+    /// A pane's terminal as a reply from tmux has it.
+    const TmuxPlace = struct {
+        /// `pane_left` and `pane_top`: the terminal's top-left cell in the
+        /// window.
+        left: isize,
+        top: isize,
+        grid: Pane.Grid,
+        alternate: bool,
+    };
+
+    /// Take a pane's place in its cell from tmux's reply, and measure from
+    /// it the window's pane status edge and the pane's scrollbar.
+    fn measurePlace(
+        self: *Viewer,
+        pane_id: usize,
+        pane: *Pane,
+        tmux: TmuxPlace,
+    ) void {
+        const cell = pane.cell;
+        const grid = tmux.grid;
+
+        // tmux has scrollbars from 3.6.
+        const scrollbars = self.isAtLeastTmux(3, 6);
+
+        // A reply can be of a layout tmux hasn't notified yet, and tmux
+        // notifies no layout when `rotate-window` moves panes. Only a place
+        // in the pane's cell that tmux's decorations explain is taken: a
+        // status row at an edge the cell reaches, and a scrollbar on one
+        // side.
+        const left = std.math.cast(size.CellCountInt, tmux.left - @as(isize, @intCast(cell.x))) orelse return;
+        const top = std.math.cast(size.CellCountInt, tmux.top - @as(isize, @intCast(cell.y))) orelse return;
+        if (grid.columns > cell.columns or grid.rows > cell.rows) return;
+        const taken_columns = cell.columns - grid.columns;
+        const taken_rows = cell.rows - grid.rows;
+        if (taken_columns != 0 and !scrollbars) return;
+        if (left != 0 and left != taken_columns) return;
+        if (top > 1 or taken_rows > 1) return;
+
+        // A status line at the top takes the row it moves the pane by,
+        // unless the row is the cell's only one.
+        if (top == 1 and taken_rows == 0 and cell.rows > 1) return;
+        const status: Window.PaneStatus = if (top == 1) .top else if (taken_rows == 1) .bottom else .none;
+        switch (status) {
+            .none => {},
+            .top => if (!cell.at_top) return,
+            .bottom => if (!cell.at_bottom) return,
+        }
+        pane.inset = .{ .left = left, .top = top };
+
+        // An alternate screen has no scrollbar to measure, and a pane at
+        // tmux's minimum width may have had its scrollbar squeezed out.
+        if (!tmux.alternate and grid.columns > 1) {
+            pane.bar = .{ .columns = taken_columns, .left = left > 0 };
+        }
+
+        const window = for (self.windows.items) |*window| {
+            if (layoutContains(window.layout, pane_id)) break window;
+        } else return;
+        window.pane_status = switch (status) {
+            .top, .bottom => status,
+
+            // The pane has all its cell's rows. That says there is no status
+            // line at an edge its cell reaches, unless the cell had only the
+            // one row, which tmux leaves it.
+            .none => if (cell.rows < 2) window.pane_status else switch (window.pane_status) {
+                .none => .none,
+                .top => if (cell.at_top) .none else .top,
+                .bottom => if (cell.at_bottom) .none else .bottom,
             },
         };
     }
 
     const PaneGeometry = struct {
         id: usize,
+        x: usize,
+        y: usize,
         width: usize,
         height: usize,
     };
@@ -3355,6 +3715,8 @@ pub const Viewer = struct {
         panes_old: *const PanesMap,
         panes_new: *PanesMap,
         layout: Layout,
+        root: *const Layout,
+        status: Window.PaneStatus,
         max_scrollback: usize,
         fresh: bool,
         visible_pane: ?PaneGeometry,
@@ -3370,6 +3732,8 @@ pub const Viewer = struct {
                         panes_old,
                         panes_new,
                         l,
+                        root,
+                        status,
                         max_scrollback,
                         fresh,
                         visible_pane,
@@ -3380,18 +3744,24 @@ pub const Viewer = struct {
 
             // A leaf! Initialize.
             .pane => |id| pane: {
+                var zoomed = false;
                 const geometry = if (visible_pane) |visible| geometry: {
                     if (visible.id == id) {
                         visible_found.* = true;
+                        zoomed = true;
                         break :geometry visible;
                     }
                     break :geometry PaneGeometry{
                         .id = id,
+                        .x = layout.x,
+                        .y = layout.y,
                         .width = layout.width,
                         .height = layout.height,
                     };
                 } else PaneGeometry{
                     .id = id,
+                    .x = layout.x,
+                    .y = layout.y,
                     .width = layout.width,
                     .height = layout.height,
                 };
@@ -3404,6 +3774,16 @@ pub const Viewer = struct {
                     geometry.height,
                 ) orelse return error.InvalidPaneGeometry;
                 if (cols == 0 or rows == 0) return error.InvalidPaneGeometry;
+
+                // A zoomed pane is all the window shows.
+                const cell: Pane.Cell = .{
+                    .x = geometry.x,
+                    .y = geometry.y,
+                    .columns = cols,
+                    .rows = rows,
+                    .at_top = zoomed or layout.y == root.y,
+                    .at_bottom = zoomed or layout.y + layout.height == root.y + root.height,
+                };
 
                 const gop = try panes_new.getOrPut(gpa_alloc, id);
                 if (gop.found_existing) break :pane;
@@ -3419,25 +3799,32 @@ pub const Viewer = struct {
                     const pane = entry.value_ptr.*;
                     gop.value_ptr.* = pane;
                     if (!fresh) break :pane;
-                    pane.layout_cols = cols;
-                    pane.layout_rows = rows;
+                    const place = panePlace(cell, status, pane.bar orelse .{}, pane.onAlternate());
+                    pane.cell = cell;
+                    pane.inset = place.inset;
+                    pane.layout_cols = place.grid.columns;
+                    pane.layout_rows = place.grid.rows;
                     if (pane.phase != .live) {
-                        const terminal_owner = pane.terminal_owner;
-                        terminal_owner.mutex.lockUncancelable(terminal_owner.terminal.io());
-                        defer terminal_owner.mutex.unlock(terminal_owner.terminal.io());
-                        try terminal_owner.terminal.resize(gpa_alloc, .{ .cols = cols, .rows = rows });
+                        const t = pane.lockTerminal();
+                        defer pane.unlockTerminal();
+                        try t.resize(gpa_alloc, .{ .cols = place.grid.columns, .rows = place.grid.rows });
                         if (pane.active_screen == .alternate) pane.primary_stale = true;
                     }
                     break :pane;
                 }
 
+                // A new pane's scrollbar isn't known until tmux reports the
+                // pane's size, which its first load does.
+                const place = panePlace(cell, status, .{}, false);
                 const pane = try Pane.init(io, gpa_alloc, .{
-                    .cols = cols,
-                    .rows = rows,
+                    .cols = place.grid.columns,
+                    .rows = place.grid.rows,
                     .max_scrollback_bytes = max_scrollback,
                 });
-                pane.layout_cols = cols;
-                pane.layout_rows = rows;
+                pane.cell = cell;
+                pane.inset = place.inset;
+                pane.layout_cols = place.grid.columns;
+                pane.layout_rows = place.grid.rows;
                 gop.value_ptr.* = pane;
             },
         }
@@ -3961,6 +4348,9 @@ const Format = struct {
             .pane_id,
             .pane_width,
             .pane_height,
+            .pane_left,
+            .pane_top,
+            .pane_scrollbars,
             // Cursor position & appearance
             .cursor_x,
             .cursor_y,
@@ -3970,6 +4360,7 @@ const Format = struct {
             .cursor_blinking,
             // Alternate screen
             .alternate_on,
+            .alternate_screen,
             .alternate_saved_x,
             .alternate_saved_y,
             // Terminal modes
@@ -4011,6 +4402,8 @@ const Format = struct {
             .pane_id,
             .pane_width,
             .pane_height,
+            .pane_left,
+            .pane_top,
             .cursor_x,
             .cursor_y,
             .history_size,
@@ -4100,7 +4493,7 @@ fn testPaneState(
 ) std.fmt.BufPrintError![]const u8 {
     return std.fmt.bufPrint(
         buffer,
-        "%{d};10;3;0;{d};1;block;;0;{d};4294967295;4294967295;" ++
+        "%{d};10;3;0;0;off;0;{d};1;block;;0;{d};1;4294967295;4294967295;" ++
             "0;1;0;0;0;{d};{d};{d};{d};{d};0;{d};{d};;{s};{s};{s}",
         .{
             state.pane_id,
@@ -4800,8 +5193,8 @@ test "session changed resets state" {
         // before injecting the notification below.
         .{
             .input = .{ .tmux = .{ .block_end = testClientBlock(
-                \\%0;83;20;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;19;8,16;VT10x;0;shell
-                \\%1;83;23;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16;VT10x;1;editor
+                \\%0;83;20;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;19;8,16;VT10x;0;shell
+                \\%1;83;23;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16;VT10x;1;editor
                 ,
             ) } },
         },
@@ -4997,8 +5390,8 @@ test "initial flow" {
     });
 
     const pane_state =
-        \\%0;83;20;8;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;1;0;19;8,16;VT10x;zsh;/Users/test/shell;one
-        \\%1;83;23;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16;VT10x;nvim;/Users/test/editor
+        \\%0;83;20;0;0;off;8;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;1;0;19;8,16;VT10x;zsh;/Users/test/shell;one
+        \\%1;83;23;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16;VT10x;nvim;/Users/test/editor
     ;
     const first_responses = [_][]const u8{
         pane_state,
@@ -6077,7 +6470,7 @@ test "alternate pane hydration restores canonical screens" {
 
     _ = try viewer.receivedPaneState(
         null,
-        "%7;20;4;5;2;1;bar;;1;1;3;1;0;1;0;0;1;0;0;0;0;0;1;1;3;8,16;VT10x;nvim;/work/editor",
+        "%7;20;4;0;0;off;5;2;1;bar;;1;1;1;3;1;0;1;0;0;1;0;0;0;0;0;1;1;3;8,16;VT10x;nvim;/work/editor",
     );
     try testing.expectEqual(5, pane.cursor.?.x);
     try testing.expectEqual(2, pane.cursor.?.y);
@@ -6110,6 +6503,13 @@ test "alternate pane hydration restores canonical screens" {
     );
     defer testing.allocator.free(alternate);
     try testing.expectEqualStrings("alternate\nsecond", alternate);
+
+    // A program that leaves by mode 1049 has its cursor put back where tmux
+    // saved it on the normal screen.
+    pane.stream.nextSlice("\x1b[?1049l");
+    try testing.expectEqual(ScreenSet.Key.primary, pane.terminal_owner.terminal.screens.active_key);
+    try testing.expectEqual(3, pane.terminal_owner.terminal.screens.active.cursor.x);
+    try testing.expectEqual(1, pane.terminal_owner.terminal.screens.active.cursor.y);
 }
 
 test "visible snapshot preserves styled trailing cells" {
@@ -6283,14 +6683,14 @@ test "targeted pane refresh preserves protocol state and isolates concurrent gro
     // either already-refreshing terminal.
     _ = try viewer.receivedPaneState(
         null,
-        "%1;5;1;0;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;0;;VT10x;0;one",
+        "%1;5;1;0;0;off;0;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;0;;VT10x;0;one",
     );
     try testing.expectEqual(10, pane_1.terminal_owner.terminal.cols);
     try testing.expectEqual(11, pane_2.terminal_owner.terminal.cols);
 
     _ = try viewer.receivedPaneState(
         1,
-        "%1;12;3;0;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;8;VT10x;0;one",
+        "%1;12;3;0;0;off;0;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;8;VT10x;0;one",
     );
 
     // The shown terminal changes only once the whole snapshot is in.
@@ -6323,7 +6723,7 @@ test "targeted pane refresh preserves protocol state and isolates concurrent gro
 
     _ = try viewer.receivedPaneState(
         2,
-        "%2;14;4;0;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;3;8;VT10x;1;two",
+        "%2;14;4;0;0;off;0;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;3;8;VT10x;1;two",
     );
     try testing.expect(try viewer.receivedPanePending(2, .{ .captured = "" }));
     try testing.expectEqual(14, pane_2.terminal_owner.terminal.cols);
@@ -6417,9 +6817,9 @@ test "client resize applies tmux's row rules in place" {
     try viewer.setClientSize(.{ .columns = 20, .rows = 10 }, TestAcceptResize{});
     try testing.expectEqual(Viewer.ClientSize{ .columns = 20, .rows = 10 }, viewer.resize_pending.?);
 
-    _ = testComplete(&viewer, "%1;20;10;0;5;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
+    _ = testComplete(&viewer, "%1;20;10;0;0;0;5;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
     _ = testComplete(&viewer, "");
-    const actions = testComplete(&viewer, "%1;20;6;0;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
+    const actions = testComplete(&viewer, "%1;20;6;0;0;0;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
 
     // tmux deleted the four rows below the cursor and moved nothing into
     // history; the mirror matches.
@@ -6509,9 +6909,9 @@ test "a resize applied in place reports the render hold it ended" {
     try testing.expect(pane.terminal_owner.terminal.modes.get(.synchronized_output));
 
     try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
-    _ = testComplete(&viewer, "%1;20;10;0;5;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
+    _ = testComplete(&viewer, "%1;20;10;0;0;0;5;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
     _ = testComplete(&viewer, "");
-    const actions = testComplete(&viewer, "%1;20;6;0;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
+    const actions = testComplete(&viewer, "%1;20;6;0;0;0;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
 
     try testing.expect(!pane.stale);
     try testing.expectEqual(6, pane.terminal_owner.terminal.rows);
@@ -6536,9 +6936,9 @@ test "a resize the mirror can't follow reports the render hold it ended" {
 
     // tmux's cursor before the resize isn't the mirror's.
     try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
-    _ = testComplete(&viewer, "%1;20;10;7;7;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
+    _ = testComplete(&viewer, "%1;20;10;0;0;7;7;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1");
     _ = testComplete(&viewer, "");
-    const actions = testComplete(&viewer, "%1;20;6;7;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
+    const actions = testComplete(&viewer, "%1;20;6;0;0;7;5;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1");
 
     // The shown pane is recaptured at once.
     try testing.expect(testCommandWith(actions, "refresh-client -A '%1:pause'") != null);
@@ -6582,11 +6982,11 @@ test "client resize keeps panes in place when tmux's layout notifications follow
     const shown = try testResizePane(&viewer, 2, 10, "b");
 
     try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
-    _ = testComplete(&viewer, "%1;20;10;1;0;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1\n" ++
-        "%2;20;10;1;0;0;0;9edf,20x10,0,0,2;9edf,20x10,0,0,2");
+    _ = testComplete(&viewer, "%1;20;10;0;0;1;0;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1\n" ++
+        "%2;20;10;0;0;1;0;0;0;9edf,20x10,0,0,2;9edf,20x10,0,0,2");
     _ = testComplete(&viewer, "");
-    _ = testComplete(&viewer, "%1;20;6;1;0;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1\n" ++
-        "%2;20;6;1;0;0;0;f15f,20x6,0,0,2;f15f,20x6,0,0,2");
+    _ = testComplete(&viewer, "%1;20;6;0;0;1;0;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1\n" ++
+        "%2;20;6;0;0;1;0;0;0;f15f,20x6,0,0,2;f15f,20x6,0,0,2");
 
     // tmux's notification for each window arrives after the reply, the
     // shown window's last.
@@ -6601,6 +7001,39 @@ test "client resize keeps panes in place when tmux's layout notifications follow
         try testing.expect(!pane.stale);
         try testing.expectEqual(6, pane.terminal_owner.terminal.rows);
     }
+}
+
+test "client resize of a pane under a status line keeps it in place when its layout change follows" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // pane-border-status: 40 rows in a 41-row cell.
+    try testAttach(
+        &viewer,
+        "3.5a",
+        "$1 @0 1 %0 50 41 a99d,50x41,0,0,0 a99d,50x41,0,0,0 zero",
+        testStateLine(0, 50, 40),
+    );
+    const pane = viewer.panes.get(0).?;
+
+    try viewer.setClientSize(.{ .columns = 50, .rows = 30 }, TestAcceptResize{});
+    _ = testComplete(&viewer, "%0;50;40;0;0;1;0;0;0;a99d,50x41,0,0,0;a99d,50x41,0,0,0");
+    _ = testComplete(&viewer, "");
+    _ = testComplete(&viewer, "%0;50;29;0;0;1;0;0;0;a39d,50x30,0,0,0;a39d,50x30,0,0,0");
+    try testing.expectEqual(29, pane.terminal_owner.terminal.rows);
+
+    // The notification's cell has 30 rows. The pane's size is still 29,
+    // so nothing is resized and nothing is recaptured.
+    const actions = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = "a39d,50x30,0,0,0",
+        .visible_layout = "a39d,50x30,0,0,0",
+        .raw_flags = "*",
+    } } });
+    try expectNoCommand(actions);
+    try testing.expect(!pane.stale);
+    try testing.expectEqual(29, pane.terminal_owner.terminal.rows);
+    try testing.expectEqual(Viewer.Pane.Grid{ .columns = 50, .rows = 29 }, pane.grid);
 }
 
 fn expectLayoutPanesTracked(viewer: *const Viewer, layout: Layout) !void {
@@ -6624,11 +7057,11 @@ test "client resize tracks a pane its samples show before its layout change" {
     // runs both before notifying the split, so both samples already hold
     // the new pane %1 and its %layout-change follows the reply.
     try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
-    _ = testComplete(&viewer, "%0;20;5;8;0;0;0;3962,20x10,0,0[20x5,0,0,0,20x4,0,6,1];\n" ++
-        "%1;20;4;0;0;0;0;;");
+    _ = testComplete(&viewer, "%0;20;5;0;0;8;0;0;0;3962,20x10,0,0[20x5,0,0,0,20x4,0,6,1];\n" ++
+        "%1;20;4;0;0;0;0;0;0;;");
     _ = testComplete(&viewer, "");
-    const actions = testComplete(&viewer, "%0;20;3;8;0;0;0;77f5,20x6,0,0[20x3,0,0,0,20x2,0,4,1];\n" ++
-        "%1;20;2;0;0;0;0;;");
+    const actions = testComplete(&viewer, "%0;20;3;0;0;8;0;0;0;77f5,20x6,0,0[20x3,0,0,0,20x2,0,4,1];\n" ++
+        "%1;20;2;0;0;0;0;0;0;;");
 
     for (viewer.windows.items) |window| try expectLayoutPanesTracked(&viewer, window.layout);
     try testing.expectEqual(Viewer.Pane.Phase.initial_hydrating, viewer.panes.get(1).?.phase);
@@ -6658,11 +7091,11 @@ test "client resize follows panes whose sample line has no layout" {
 
     // tmux prints the window's layout once, on its top-left pane.
     try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
-    _ = testComplete(&viewer, "%1;20;5;0;0;0;0;b972,20x10,0,0[20x5,0,0,1,20x4,0,6,2];\n" ++
-        "%2;20;4;0;0;0;0;;");
+    _ = testComplete(&viewer, "%1;20;5;0;0;0;0;0;0;b972,20x10,0,0[20x5,0,0,1,20x4,0,6,2];\n" ++
+        "%2;20;4;0;0;0;0;0;0;;");
     _ = testComplete(&viewer, "");
-    const actions = testComplete(&viewer, "%1;20;3;0;0;0;0;f805,20x6,0,0[20x3,0,0,1,20x2,0,4,2];\n" ++
-        "%2;20;2;0;0;0;0;;");
+    const actions = testComplete(&viewer, "%1;20;3;0;0;0;0;0;0;f805,20x6,0,0[20x3,0,0,1,20x2,0,4,2];\n" ++
+        "%2;20;2;0;0;0;0;0;0;;");
 
     for (actions) |action| try testing.expect(action != .command);
     try testing.expectEqual(3, top.terminal_owner.terminal.rows);
@@ -6685,11 +7118,11 @@ test "client resize recaptures panes whose output may have passed the reply" {
     try viewer.setClientSize(.{ .columns = 20, .rows = 6 }, TestAcceptResize{});
     testOutput(&viewer, 1, "a");
     testOutput(&viewer, 2, "b");
-    _ = testComplete(&viewer, "%1;20;10;1;0;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1\n" ++
-        "%2;20;10;1;0;0;0;9edf,20x10,0,0,2;9edf,20x10,0,0,2");
+    _ = testComplete(&viewer, "%1;20;10;0;0;1;0;0;0;9ede,20x10,0,0,1;9ede,20x10,0,0,1\n" ++
+        "%2;20;10;0;0;1;0;0;0;9edf,20x10,0,0,2;9edf,20x10,0,0,2");
     _ = testComplete(&viewer, "");
-    const actions = testComplete(&viewer, "%1;20;6;1;0;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1\n" ++
-        "%2;20;6;1;0;0;0;f15f,20x6,0,0,2;f15f,20x6,0,0,2");
+    const actions = testComplete(&viewer, "%1;20;6;0;0;1;0;0;0;f15e,20x6,0,0,1;f15e,20x6,0,0,1\n" ++
+        "%2;20;6;0;0;1;0;0;0;f15f,20x6,0,0,2;f15f,20x6,0,0,2");
 
     // Both panes printed during the resize, so either could be out of order.
     // The shown pane is recaptured now; the hidden one when it's shown.
@@ -6733,7 +7166,7 @@ test "paused recapture replays output that postdates the snapshot" {
 
     // Output after it postdates the snapshot, even if it arrives first.
     testOutput(&viewer, 1, "LATE");
-    _ = testComplete(&viewer, "%1;20;3;4;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
+    _ = testComplete(&viewer, "%1;20;3;0;0;off;4;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
     _ = testComplete(&viewer, "");
     _ = testComplete(&viewer, "");
     _ = testComplete(&viewer, "SNAP");
@@ -6766,7 +7199,7 @@ test "a recapture keeps the modes tmux doesn't report as the pane's output set t
 
     try viewer.refreshPane(1, TestAcceptPause{});
     _ = testComplete(&viewer, "");
-    _ = testComplete(&viewer, "%1;20;3;6;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
+    _ = testComplete(&viewer, "%1;20;3;0;0;off;6;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
     _ = testComplete(&viewer, "");
     _ = testComplete(&viewer, "");
     _ = testComplete(&viewer, "prompt");
@@ -6786,7 +7219,7 @@ const TestAcceptPause = struct {
 };
 
 const test_alternate_state =
-    "%1;20;3;0;0;1;block;;0;1;0;0;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;vim;/tmp";
+    "%1;20;3;0;0;off;0;0;1;block;;0;1;1;0;0;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;vim;/tmp";
 
 /// Recapture pane 1 (3 rows) while its program is on the alternate screen,
 /// up to the snapshot, and return the pane.
@@ -6822,6 +7255,32 @@ test "the normal screen tmux kept at another height is recaptured when the progr
     const left = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &leave } } });
     try testing.expect(testCommandWith(left, "refresh-client -A '%1:pause'") != null);
     try testing.expect(!pane.primary_stale);
+}
+
+test "a recapture on the alternate screen keeps the attributes the mirror saved with the cursor" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    viewer.state = .command_queue;
+    viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
+    try viewer.windows.append(testing.allocator, try testResizeWindow(1, "9ede,20x10,0,0,1", true));
+
+    // The mirror saw the program enter the alternate screen in red, two
+    // columns in. tmux's state gives the saved cursor's place as 0,0.
+    const pane = try testResizePane(&viewer, 1, 3, "ab\x1b[31m\x1b[?1049h");
+    try viewer.refreshPane(1, TestAcceptPause{});
+    _ = testComplete(&viewer, "");
+    _ = testFinishAlternateRecapture(&viewer, "N0\nN1\nN2");
+    _ = testComplete(&viewer, "");
+    try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
+
+    testOutput(&viewer, 1, "\x1b[?1049l");
+    const screen = pane.terminal_owner.terminal.screens.active;
+    try testing.expectEqual(0, screen.cursor.x);
+    try testing.expectEqual(0, screen.cursor.y);
+    try testing.expectEqual(
+        @as(@import("../../terminal/style.zig").Style.Color, .{ .palette = 1 }),
+        screen.cursor.style.fg_color,
+    );
 }
 
 test "the normal screen tmux kept at the pane's size needs no recapture" {
@@ -6862,7 +7321,7 @@ test "pane state restores a cursor waiting to wrap" {
         pub fn submitPaneRefresh(_: @This(), _: []const []const u8) !void {}
     };
     try viewer.refreshPane(1, Accept{});
-    _ = testComplete(&viewer, "%1;20;3;20;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
+    _ = testComplete(&viewer, "%1;20;3;0;0;off;20;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
     _ = testComplete(&viewer, "");
     _ = testComplete(&viewer, "");
     _ = testComplete(&viewer, "XXXXXXXXXXXXXXXXXXXX\r\nZ");
@@ -6892,11 +7351,37 @@ fn testAttach(
     for (viewer.panes.values()) |pane| try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
 }
 
-/// A pane's list-panes line with its cursor at the top left and no history.
+/// A pane's list-panes line with its cursor at the top left and no history,
+/// for a pane whose terminal is at the window's top left.
 inline fn testStateLine(comptime pane_id: usize, comptime cols: usize, comptime rows: usize) []const u8 {
+    return testStateLineAt(pane_id, 0, 0, cols, rows, .{});
+}
+
+const TestStateScreen = struct {
+    /// The program is on its alternate screen.
+    alternate: bool = false,
+    /// The pane's `alternate-screen` option.
+    option: bool = true,
+    /// The pane's `pane-scrollbars` option, which a tmux before 3.6 expands
+    /// to nothing.
+    scrollbars: []const u8 = "on",
+};
+
+/// A pane's list-panes line with its terminal at `left`, `top` in the window.
+inline fn testStateLineAt(
+    comptime pane_id: usize,
+    comptime left: isize,
+    comptime top: isize,
+    comptime cols: usize,
+    comptime rows: usize,
+    comptime screen: TestStateScreen,
+) []const u8 {
     return comptime std.fmt.comptimePrint(
-        "%{d};{d};{d};0;0;1;block;;0;0;0;0;0;1;0;0;0;0;0;0;0;0;0;0;{d};;VT10x;zsh;/tmp",
-        .{ pane_id, cols, rows, rows - 1 },
+        "%{d};{d};{d};{d};{d};{s};0;0;1;block;;0;{d};{d};0;0;0;1;0;0;0;0;0;0;0;0;0;0;{d};;VT10x;{s};/tmp",
+        .{
+            pane_id,           cols,                           rows,                        left,     top,
+            screen.scrollbars, @intFromBool(screen.alternate), @intFromBool(screen.option), rows - 1, if (screen.alternate) "vim" else "zsh",
+        },
     );
 }
 
@@ -7026,6 +7511,471 @@ test "a layout change of one window alone still resizes its panes" {
     try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, unzoomed.phase);
 }
 
+test "a pane's terminal is its cell less tmux's status row and scrollbar" {
+    const Cell = Viewer.Pane.Cell;
+    const Place = Viewer.Place;
+    const whole: Cell = .{ .columns = 50, .rows = 41, .at_top = true, .at_bottom = true };
+    const upper: Cell = .{ .columns = 50, .rows = 20, .at_top = true };
+    const lower: Cell = .{ .y = 21, .columns = 50, .rows = 20, .at_bottom = true };
+    const middle: Cell = .{ .y = 21, .columns = 50, .rows = 20 };
+    const place = struct {
+        fn place(left: size.CellCountInt, top: size.CellCountInt, columns: size.CellCountInt, rows: size.CellCountInt) Place {
+            return .{ .inset = .{ .left = left, .top = top }, .grid = .{ .columns = columns, .rows = rows } };
+        }
+    }.place;
+
+    try testing.expectEqual(place(0, 0, 50, 41), Viewer.panePlace(whole, .none, .{}, false));
+    try testing.expectEqual(place(0, 1, 50, 40), Viewer.panePlace(whole, .top, .{}, false));
+    try testing.expectEqual(place(0, 0, 50, 40), Viewer.panePlace(whole, .bottom, .{}, false));
+
+    // Only the panes at the status edge give a row, and only a top status
+    // line moves the terminal.
+    try testing.expectEqual(place(0, 1, 50, 19), Viewer.panePlace(upper, .top, .{}, false));
+    try testing.expectEqual(place(0, 0, 50, 20), Viewer.panePlace(lower, .top, .{}, false));
+    try testing.expectEqual(place(0, 0, 50, 20), Viewer.panePlace(upper, .bottom, .{}, false));
+    try testing.expectEqual(place(0, 0, 50, 19), Viewer.panePlace(lower, .bottom, .{}, false));
+    try testing.expectEqual(place(0, 0, 50, 20), Viewer.panePlace(middle, .top, .{}, false));
+
+    // A scrollbar's columns go while the normal screen shows, and one on the
+    // left moves the terminal. tmux takes a scrollbar of any width.
+    try testing.expectEqual(place(0, 1, 48, 40), Viewer.panePlace(whole, .top, .{ .columns = 2 }, false));
+    try testing.expectEqual(place(2, 1, 48, 40), Viewer.panePlace(whole, .top, .{ .columns = 2, .left = true }, false));
+    try testing.expectEqual(place(10, 0, 40, 41), Viewer.panePlace(whole, .none, .{ .columns = 10, .left = true }, false));
+    try testing.expectEqual(place(0, 1, 50, 40), Viewer.panePlace(whole, .top, .{ .columns = 2, .left = true }, true));
+
+    // tmux keeps a pane's last row and column, and still moves the pane
+    // below a top status line and right of a left scrollbar.
+    const sliver: Cell = .{ .columns = 2, .rows = 1, .at_top = true, .at_bottom = true };
+    try testing.expectEqual(place(0, 0, 1, 1), Viewer.panePlace(sliver, .bottom, .{ .columns = 2 }, false));
+    try testing.expectEqual(place(1, 1, 1, 1), Viewer.panePlace(sliver, .top, .{ .columns = 2, .left = true }, false));
+}
+
+const test_stacked_layout = "b5dc,50x41,0,0[50x20,0,0,0,50x20,0,21,1]";
+
+test "panes under a pane status line take tmux's size from a layout change without asking" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // pane-border-status bottom, top/bottom split: the lower pane has a
+    // row less than its cell.
+    try testAttach(
+        &viewer,
+        "3.8",
+        "$1 @0 1 %0 50 41 " ++ test_stacked_layout ++ " " ++ test_stacked_layout ++ " zero",
+        testStateLine(0, 50, 20) ++ "\n" ++ testStateLineAt(1, 0, 21, 50, 19, .{}),
+    );
+    try testing.expectEqual(Viewer.Window.PaneStatus.bottom, viewer.windows.items[0].pane_status);
+
+    // tmux notifies the same layout again, as it does when another client
+    // attaches. The panes already have tmux's sizes, so nothing is sent.
+    const same = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = test_stacked_layout,
+        .visible_layout = test_stacked_layout,
+        .raw_flags = "*",
+    } } });
+    try expectNoCommand(same);
+    try expectPanesInPlace(&viewer, &.{ .{ 50, 20 }, .{ 50, 19 } });
+
+    // Another client zooms the upper pane. The pane now reaches the bottom
+    // edge, so it has the window's rows less the status row, before tmux
+    // has been asked anything.
+    const zoomed = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = test_stacked_layout,
+        .visible_layout = test_zoomed_layouts[0],
+        .raw_flags = "*Z",
+    } } });
+    const pane = viewer.panes.get(0).?;
+    try testing.expectEqual(50, pane.terminal_owner.terminal.cols);
+    try testing.expectEqual(40, pane.terminal_owner.terminal.rows);
+    try testing.expectEqual(Viewer.Pane.Grid{ .columns = 50, .rows = 40 }, pane.grid);
+
+    // What is sent is build 19's recapture of the resized pane, and no
+    // other read.
+    var sent: usize = 0;
+    for (zoomed) |action| switch (action) {
+        .command => |group| {
+            sent += group.members.len;
+            try testing.expectEqualStrings("refresh-client -A '%0:pause'", group.members[0]);
+        },
+        else => {},
+    };
+    try testing.expectEqual(1, sent);
+}
+
+test "a pane with a scrollbar takes tmux's size when another client splits the window" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // pane-scrollbars on: 49 columns in a 50-column cell.
+    try testAttach(
+        &viewer,
+        "3.8",
+        "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero",
+        testStateLine(0, 49, 41),
+    );
+    const pane = viewer.panes.get(0).?;
+    try testing.expectEqual(@as(?Viewer.Pane.Bar, .{ .columns = 1 }), pane.bar);
+    try testing.expectEqual(Viewer.Window.PaneStatus.none, viewer.windows.items[0].pane_status);
+
+    _ = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = test_split_layouts[0],
+        .visible_layout = test_split_layouts[0],
+        .raw_flags = "*",
+    } } });
+    try testing.expectEqual(24, pane.terminal_owner.terminal.cols);
+    try testing.expectEqual(41, pane.terminal_owner.terminal.rows);
+}
+
+test "a pane with a scrollbar takes the alternate screen's width before the program draws on it" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // pane-scrollbars on: 49 columns in a 50-column cell.
+    try testAttach(
+        &viewer,
+        "3.8",
+        "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero",
+        testStateLine(0, 49, 41),
+    );
+    const pane = viewer.panes.get(0).?;
+    const t = &pane.terminal_owner.terminal;
+    testOutput(&viewer, 0, "wrapped at 49");
+
+    // tmux hides the scrollbar on the alternate screen: the program's next
+    // bytes are 50 columns wide, and they arrive with the switch.
+    testOutput(&viewer, 0, "\\033[?1049h\\033[H" ++ ("A" ** 50));
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(50, t.cols);
+    try testing.expectEqual(Viewer.Pane.Grid{ .columns = 50, .rows = 41 }, pane.grid);
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+    try testing.expect(t.screens.active.cursor.pending_wrap);
+
+    // Back on the normal screen the scrollbar returns.
+    testOutput(&viewer, 0, "\\033[?1049l");
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(49, t.cols);
+    try testing.expect(!pane.stale);
+    const screen = try t.plainString(testing.allocator);
+    defer testing.allocator.free(screen);
+    try testing.expectEqualStrings("wrapped at 49", screen);
+}
+
+/// A pane's state line with the program on its alternate screen.
+inline fn testAlternateStateLine(comptime pane_id: usize, comptime cols: usize, comptime rows: usize) []const u8 {
+    return testStateLineAt(pane_id, 0, 0, cols, rows, .{ .alternate = true });
+}
+
+test "a pane first seen on its alternate screen is recaptured when the program leaves it only if it may have a scrollbar" {
+    const single = "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero";
+
+    // With pane-scrollbars on, tmux gives the normal screen a scrollbar, and
+    // the alternate screen doesn't show how wide or on which side.
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testAttach(&viewer, "3.8", single, testAlternateStateLine(0, 50, 41));
+        const pane = viewer.panes.get(0).?;
+        try testing.expectEqual(@as(?Viewer.Pane.Bar, null), pane.bar);
+        // This attach captured no saved normal screen, which is a reason of
+        // its own to recapture. Take it away to leave the scrollbar's.
+        pane.primary_stale = false;
+
+        var leave = "\\033[?1049l".*;
+        const actions = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = &leave } } });
+        try testing.expect(testCommandWith(actions, "refresh-client -A '%0:pause'") != null);
+    }
+
+    // With the option off, or on a tmux before 3.6, which has none, there
+    // is no scrollbar on either screen and nothing to ask.
+    inline for (.{ .{ "3.8", "off" }, .{ "3.5a", "" } }) |case| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        const state = testStateLineAt(0, 0, 0, 50, 41, .{ .alternate = true, .scrollbars = case[1] });
+        try testAttach(&viewer, case[0], single, state);
+        const pane = viewer.panes.get(0).?;
+        try testing.expectEqual(@as(?Viewer.Pane.Bar, .{}), pane.bar);
+        pane.primary_stale = false;
+
+        var leave = "\\033[?1049l".*;
+        try expectNoCommand(viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = &leave } } }));
+        try testing.expect(!pane.stale);
+    }
+}
+
+test "a reset on the alternate screen reloads the pane from tmux" {
+    const single = "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero";
+    const Case = struct {
+        /// The program's output, in the chunks tmux sends it.
+        output: []const []const u8,
+        /// The chunk that makes the client recapture the pane, if one does.
+        reloads: ?usize,
+    };
+    const cases = [_]Case{
+        // tmux stays on the alternate screen, at its width, and keeps the
+        // normal screen and its history for the program's return. The
+        // mirror's reset has dropped them.
+        .{ .output = &.{ "\\033[?1049h", "\\033c" }, .reloads = 1 },
+        .{ .output = &.{"\\033[?1049h\\033c\\033[?1049l"}, .reloads = 0 },
+        // The mirror ends on the screen it began the chunk on.
+        .{ .output = &.{ "\\033[?1049h", "\\033c\\033[?1049h" }, .reloads = 1 },
+        // A reset on the normal screen leaves both on it.
+        .{ .output = &.{ "\\033c", "\\033[?1049h\\033[?1049l\\033c" }, .reloads = null },
+    };
+    for (cases) |case| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        // A scrollbar on the left: 49 columns from column 1.
+        try testAttach(&viewer, "3.8", single, testStateLineAt(0, 1, 0, 49, 41, .{}));
+        const pane = viewer.panes.get(0).?;
+
+        for (case.output, 0..) |chunk, i| {
+            const data = try testing.allocator.dupe(u8, chunk);
+            defer testing.allocator.free(data);
+            const actions = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = data } } });
+            if (case.reloads == i) {
+                try testing.expect(testCommandWith(actions, "refresh-client -A '%0:pause'") != null);
+                try testing.expectEqual(Viewer.Pane.Phase.refresh_pausing, pane.phase);
+            } else {
+                try expectNoCommand(actions);
+            }
+        }
+        if (case.reloads == null) {
+            try testing.expect(!pane.stale);
+            try testing.expectEqual(Viewer.Pane.Rect{ .x = 1, .y = 0, .columns = 49, .rows = 41 }, pane.rect());
+        }
+    }
+}
+
+test "output replayed after a recapture that resets the alternate screen reloads the pane again" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    const pane = try testAlternateRecapture(&viewer);
+
+    // tmux sent the reset after it paused the pane.
+    var reset = "\\033c".*;
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &reset } } });
+    try testing.expect(!pane.stale);
+    const finished = testFinishAlternateRecapture(&viewer, "N0\nN1\nN2");
+    try testing.expect(testCommandWith(finished, "refresh-client -A '%1:pause'") != null);
+}
+
+test "a pane tmux counts no rows for has its screen's one row" {
+    // Before 3.8 a pane status line takes the only row of a one-row cell at
+    // its edge, and tmux reports the pane zero rows high, a row down.
+    const stacked = "$1 @0 1 %1 50 12 9e79,50x12,0,0[50x1,0,0,0,50x10,0,2,1] 9e79,50x12,0,0[50x1,0,0,0,50x10,0,2,1] zero";
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+    try testAttach(
+        &viewer,
+        "3.5a",
+        stacked,
+        "%0;50;0;0;1;;0;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;0;;VT10x;zsh;/tmp\n" ++
+            testStateLineAt(1, 0, 2, 50, 10, .{ .scrollbars = "" }),
+    );
+    const pane = viewer.panes.get(0).?;
+    try testing.expectEqual(Viewer.Pane.Rect{ .x = 0, .y = 1, .columns = 50, .rows = 1 }, pane.rect());
+    try testing.expectEqual(1, pane.terminal_owner.terminal.rows);
+    try testing.expect(!pane.stale);
+    try testing.expectEqual(
+        Viewer.Pane.Rect{ .x = 0, .y = 2, .columns = 50, .rows = 10 },
+        viewer.panes.get(1).?.rect(),
+    );
+}
+
+test "a place tmux reports outside the pane's cell is another layout's, and measures nothing" {
+    const single = "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero";
+    const split = "$1 @0 1 %0 50 41 " ++ test_split_layouts[0] ++ " " ++ test_split_layouts[0] ++ " zero";
+
+    // The reply is of a layout tmux hasn't notified yet, where the pane is
+    // 24 columns from column 13: no scrollbar leaves columns on both sides.
+    // tmux's size is the mirror's all the same.
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testAttach(&viewer, "3.8", single, testStateLineAt(0, 13, 0, 24, 41, .{}));
+        const pane = viewer.panes.get(0).?;
+        try testing.expectEqual(@as(?Viewer.Pane.Bar, null), pane.bar);
+        try testing.expectEqual(Viewer.Pane.Rect{ .x = 0, .y = 0, .columns = 24, .rows = 41 }, pane.rect());
+    }
+
+    // Another client's `rotate-window` swapped the panes, and tmux notifies
+    // no layout for it. Each pane's view stays in the cell this viewer has
+    // for it, where two views would otherwise share a cell.
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testAttach(
+            &viewer,
+            "3.8",
+            split,
+            testStateLineAt(0, 26, 0, 24, 41, .{}) ++ "\n" ++ testStateLineAt(1, 0, 0, 25, 41, .{}),
+        );
+        try testing.expectEqual(
+            Viewer.Pane.Rect{ .x = 0, .y = 0, .columns = 24, .rows = 41 },
+            viewer.panes.get(0).?.rect(),
+        );
+        try testing.expectEqual(
+            Viewer.Pane.Rect{ .x = 26, .y = 0, .columns = 25, .rows = 41 },
+            viewer.panes.get(1).?.rect(),
+        );
+    }
+
+    // A floating pane's place can be left of and above the window. It is
+    // tmux's data, for a pane this viewer tracks and for one it doesn't.
+    {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testAttach(
+            &viewer,
+            "3.8",
+            single,
+            testStateLineAt(0, -17, -3, 50, 41, .{}) ++ "\n" ++ testStateLineAt(9, -17, 3, 30, 10, .{}),
+        );
+        const pane = viewer.panes.get(0).?;
+        try testing.expectEqual(Viewer.Pane.Rect{ .x = 0, .y = 0, .columns = 50, .rows = 41 }, pane.rect());
+        try testing.expect(viewer.panes.get(9) == null);
+    }
+}
+
+test "a pane's terminal is placed where tmux has it: below a top status line and right of a left scrollbar" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // pane-border-status top, pane-scrollbars on at the left: tmux has the
+    // 49x40 terminal at column 1, row 1 of the 50x41 window.
+    try testAttach(
+        &viewer,
+        "3.8",
+        "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero",
+        testStateLineAt(0, 1, 1, 49, 40, .{}),
+    );
+    const pane = viewer.panes.get(0).?;
+    try testing.expectEqual(Viewer.Pane.Rect{ .x = 1, .y = 1, .columns = 49, .rows = 40 }, pane.rect());
+    try testing.expectEqual(Viewer.Window.PaneStatus.top, viewer.windows.items[0].pane_status);
+    try testing.expectEqual(@as(?Viewer.Pane.Bar, .{ .columns = 1, .left = true }), pane.bar);
+
+    // Another client splits the window left and right. Both terminals are
+    // placed from the layout alone: the first keeps its scrollbar, and the
+    // new pane's isn't known until its first state.
+    _ = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = test_split_layouts[0],
+        .visible_layout = test_split_layouts[0],
+        .raw_flags = "*",
+    } } });
+    try testing.expectEqual(Viewer.Pane.Rect{ .x = 1, .y = 1, .columns = 24, .rows = 40 }, pane.rect());
+    try testing.expectEqual(
+        Viewer.Pane.Rect{ .x = 26, .y = 1, .columns = 24, .rows = 40 },
+        viewer.panes.get(1).?.rect(),
+    );
+}
+
+test "a lone pane's size says which edge the pane status line is at" {
+    // The pane reaches both edges of the window, and a row less than the
+    // window says only that there is a status line. Where tmux has the pane
+    // says which edge.
+    inline for (.{
+        .{ Viewer.Window.PaneStatus.top, 1, [2]size.CellCountInt{ 19, 20 } },
+        .{ Viewer.Window.PaneStatus.bottom, 0, [2]size.CellCountInt{ 20, 19 } },
+    }) |case| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testAttach(
+            &viewer,
+            "3.8",
+            "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero",
+            testStateLineAt(0, 0, case[1], 50, 40, .{}),
+        );
+        try testing.expectEqual(case[0], viewer.windows.items[0].pane_status);
+
+        // Another client splits the window top and bottom: the pane at the
+        // status edge has the row less.
+        _ = viewer.next(.{ .tmux = .{ .layout_change = .{
+            .window_id = 0,
+            .layout = test_stacked_layout,
+            .visible_layout = test_stacked_layout,
+            .raw_flags = "*",
+        } } });
+        try testing.expectEqual(case[2][0], viewer.panes.get(0).?.grid.rows);
+        try testing.expectEqual(case[2][1], viewer.panes.get(1).?.grid.rows);
+        try testing.expectEqual(@as(usize, case[1]), viewer.panes.get(0).?.rect().y);
+    }
+}
+
+test "a scrollbar of any width is measured, and the pane follows the program between screens" {
+    // pane-scrollbars-style width=5,pad=5: tmux keeps ten columns, on the
+    // left or the right of the pane.
+    inline for (.{ true, false }) |left| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+        defer viewer.deinit();
+        try testAttach(
+            &viewer,
+            "3.8",
+            "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero",
+            testStateLineAt(0, if (left) 10 else 0, 0, 40, 41, .{}),
+        );
+        const pane = viewer.panes.get(0).?;
+        try testing.expectEqual(@as(?Viewer.Pane.Bar, .{ .columns = 10, .left = left }), pane.bar);
+        const normal: Viewer.Pane.Rect = .{ .x = if (left) 10 else 0, .y = 0, .columns = 40, .rows = 41 };
+        try testing.expectEqual(normal, pane.rect());
+        viewer.markRectsReported();
+
+        // Output that switches no screen moves nothing.
+        testOutput(&viewer, 0, "plain");
+        try testing.expect(!viewer.takePaneRectChanges());
+
+        // The alternate screen has the whole cell.
+        testOutput(&viewer, 0, "\\033[?1049h");
+        try testing.expect(viewer.command_queue.empty());
+        try testing.expectEqual(Viewer.Pane.Rect{ .x = 0, .y = 0, .columns = 50, .rows = 41 }, pane.rect());
+        try testing.expect(viewer.takePaneRectChanges());
+        try testing.expect(!viewer.takePaneRectChanges());
+
+        testOutput(&viewer, 0, "\\033[?1049l");
+        try testing.expect(viewer.command_queue.empty());
+        try testing.expectEqual(normal, pane.rect());
+        try testing.expect(viewer.takePaneRectChanges());
+    }
+}
+
+test "a pane whose alternate-screen option is off keeps its size when the program asks for the alternate screen" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
+    defer viewer.deinit();
+
+    // pane-scrollbars on, alternate-screen off: tmux passes the program's
+    // request on and stays on its 49-column normal screen.
+    try testAttach(
+        &viewer,
+        "3.8",
+        "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero",
+        testStateLineAt(0, 0, 0, 49, 41, .{ .option = false }),
+    );
+    const pane = viewer.panes.get(0).?;
+    const t = &pane.terminal_owner.terminal;
+    viewer.markRectsReported();
+
+    testOutput(&viewer, 0, "\\033[?1049h");
+    try testing.expect(viewer.command_queue.empty());
+    try testing.expectEqual(49, t.cols);
+    try testing.expect(!viewer.takePaneRectChanges());
+
+    // Another client's split is sized for tmux's normal screen, with its
+    // scrollbar.
+    _ = viewer.next(.{ .tmux = .{ .layout_change = .{
+        .window_id = 0,
+        .layout = test_split_layouts[0],
+        .visible_layout = test_split_layouts[0],
+        .raw_flags = "*",
+    } } });
+    try testing.expectEqual(24, t.cols);
+
+    testOutput(&viewer, 0, "\\033[?1049l");
+    try testing.expectEqual(24, t.cols);
+}
+
 /// Rows R`first` to R`last`, each followed by `sep`.
 inline fn testRows(comptime first: usize, comptime last: usize, comptime sep: []const u8) []const u8 {
     return comptime rows: {
@@ -7110,14 +8060,14 @@ const TestAcceptCaptures = struct {
     }
 };
 
-const test_show_before = "%0;50;41;0;40;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
-    "\n%1;24;41;0;0;0;0;;";
-const test_show_after = "%0;50;25;1;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0" ++
-    "\n%1;24;25;0;0;0;0;;";
-const test_hide_before = "%0;50;25;1;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0" ++
-    "\n%1;24;25;0;0;0;0;;";
-const test_hide_after = "%0;50;41;1;40;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
-    "\n%1;24;41;0;0;0;0;;";
+const test_show_before = "%0;50;41;0;0;0;40;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
+    "\n%1;24;41;0;0;0;0;0;0;;";
+const test_show_after = "%0;50;25;0;0;1;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0" ++
+    "\n%1;24;25;0;0;0;0;0;0;;";
+const test_hide_before = "%0;50;25;0;0;1;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0" ++
+    "\n%1;24;25;0;0;0;0;0;0;;";
+const test_hide_after = "%0;50;41;0;0;1;40;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
+    "\n%1;24;41;0;0;0;0;0;0;;";
 
 /// Reply to a resize group: the samples, then the screen captures. Returns
 /// the last reply's actions.
@@ -7228,7 +8178,7 @@ test "a zoomed pane's resize keeps a cursor waiting to wrap" {
     _ = testCompleteResize(
         &viewer,
         test_show_before,
-        "%0;50;25;50;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0\n%1;24;25;0;0;0;0;;",
+        "%0;50;25;0;0;50;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0\n%1;24;25;0;0;0;0;0;0;;",
         &.{.{ .success = testRows(26, 49, "\n") ++ "$" ** 50 }},
     );
     try testing.expect(!pane.stale);
@@ -7271,15 +8221,15 @@ fn testDetourFallback(version: []const u8, fallback: TestDetourFallback) !void {
         testOutput(&viewer, 1, "\x1b[0m");
     }
     const before = switch (fallback) {
-        .cursor => "%0;50;41;0;39;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
-            "\n%1;24;41;0;0;0;0;;",
+        .cursor => "%0;50;41;0;0;0;39;10;0;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++
+            "\n%1;24;41;0;0;0;0;0;0;;",
         .region_scroll => test_hide_before,
         else => test_show_before,
     };
     const after = switch (fallback) {
-        .unzoomed => "%0;25;25;0;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};\n%1;24;25;0;0;0;0;;",
-        .rotated => "%0;41;50;0;40;10;0;cc4a,41x50,0,0{20x50,0,0,0,20x50,21,0,1};a7dd,41x50,0,0,0" ++
-            "\n%1;20;50;0;0;0;0;;",
+        .unzoomed => "%0;25;25;0;0;0;24;26;0;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};\n%1;24;25;0;0;0;0;0;0;;",
+        .rotated => "%0;41;50;0;0;0;40;10;0;cc4a,41x50,0,0{20x50,0,0,0,20x50,21,0,1};a7dd,41x50,0,0,0" ++
+            "\n%1;20;50;0;0;0;0;0;0;;",
         .region_scroll => test_hide_after,
         else => test_show_after,
     };
@@ -7323,11 +8273,11 @@ test "a zoomed top/bottom split and a single pane resize by rows without a captu
         const pane = try testLivePane(&viewer, 0, 50, 41, testRows(0, 49, "\r\n"));
 
         try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptResize{});
-        _ = testComplete(&viewer, "%0;50;41;0;40;10;0;b5dc,50x41,0,0[50x20,0,0,0,50x20,0,21,1];a99d,50x41,0,0,0\n" ++
-            "%1;50;20;0;0;0;0;;");
+        _ = testComplete(&viewer, "%0;50;41;0;0;0;40;10;0;b5dc,50x41,0,0[50x20,0,0,0,50x20,0,21,1];a99d,50x41,0,0,0\n" ++
+            "%1;50;20;0;0;0;0;0;0;;");
         _ = testComplete(&viewer, "");
-        const actions = testComplete(&viewer, "%0;50;25;0;24;26;0;ff68,50x25,0,0[50x12,0,0,0,50x12,0,13,1];" ++
-            "b59d,50x25,0,0,0\n%1;50;12;0;0;0;0;;");
+        const actions = testComplete(&viewer, "%0;50;25;0;0;0;24;26;0;ff68,50x25,0,0[50x12,0,0,0,50x12,0,13,1];" ++
+            "b59d,50x25,0,0,0\n%1;50;12;0;0;0;0;0;0;;");
         try expectNoRecapture(actions);
         try testing.expect(!pane.stale);
         try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 48, "\n") ++ "R49");
@@ -7341,9 +8291,9 @@ test "a zoomed top/bottom split and a single pane resize by rows without a captu
         const pane = try testLivePane(&viewer, 0, 50, 41, testRows(0, 49, "\r\n"));
 
         try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptResize{});
-        _ = testComplete(&viewer, "%0;50;41;0;40;10;0;a99d,50x41,0,0,0;");
+        _ = testComplete(&viewer, "%0;50;41;0;0;0;40;10;0;a99d,50x41,0,0,0;");
         _ = testComplete(&viewer, "");
-        const actions = testComplete(&viewer, "%0;50;25;0;24;26;0;b59d,50x25,0,0,0;");
+        const actions = testComplete(&viewer, "%0;50;25;0;0;0;24;26;0;b59d,50x25,0,0,0;");
         try expectNoRecapture(actions);
         try testing.expect(!pane.stale);
         try expectScreen(pane, testRows(0, 24, "\n") ++ "R25", testRows(26, 48, "\n") ++ "R49");
@@ -7359,8 +8309,8 @@ test "a zoomed pane's resize on the alternate screen draws tmux's screen and lea
     try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptCaptures{ .panes = &.{0} });
     const actions = testCompleteResize(
         &viewer,
-        "%0;50;41;3;0;10;1;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++ "\n%1;24;41;0;0;0;0;;",
-        "%0;50;25;3;0;10;1;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0\n%1;24;25;0;0;0;0;;",
+        "%0;50;41;0;0;3;0;10;1;" ++ test_split_layouts[0] ++ ";" ++ test_zoomed_layouts[0] ++ "\n%1;24;41;0;0;0;0;0;0;;",
+        "%0;50;25;0;0;3;0;10;1;fa58,50x25,0,0{25x25,0,0,0,24x25,26,0,1};b59d,50x25,0,0,0\n%1;24;25;0;0;0;0;0;0;;",
         &.{.{ .success = "ALT\n\nredrawn" }},
     );
     try expectNoRecapture(actions);
@@ -7406,10 +8356,10 @@ inline fn testSplitSamples(comptime count: usize, comptime after: bool) []const 
         for (0..count) |i| {
             if (i > 0) text = text ++ "\n";
             text = text ++ if (after) std.fmt.comptimePrint(
-                "%{d};50;25;1;24;26;0;{s}\n%{d};24;25;0;0;0;0;;",
+                "%{d};50;25;0;0;1;24;26;0;{s}\n%{d};24;25;0;0;0;0;0;0;;",
                 .{ 2 * i, test_split_after_layouts[i], 2 * i + 1 },
             ) else std.fmt.comptimePrint(
-                "%{d};50;41;0;40;10;0;{s};{s}\n%{d};24;41;0;0;0;0;;",
+                "%{d};50;41;0;0;0;40;10;0;{s};{s}\n%{d};24;41;0;0;0;0;0;0;;",
                 .{ 2 * i, test_split_layouts[i], test_zoomed_layouts[i], 2 * i + 1 },
             );
         }
@@ -7458,7 +8408,7 @@ test "a client resize captures only the current window's zoomed pane and leaves 
     }
 }
 
-const test_resize_sample = "list-panes -s -F '#{pane_id};#{pane_width};#{pane_height};#{cursor_x};#{cursor_y};" ++
+const test_resize_sample = "list-panes -s -F '#{pane_id};#{pane_width};#{pane_height};#{pane_left};#{pane_top};#{cursor_x};#{cursor_y};" ++
     "#{history_size};#{alternate_on};#{?#{||:#{&&:#{window_zoomed_flag},#{pane_active}},#{&&:#{pane_at_top}," ++
     "#{pane_at_left}}},#{window_layout};#{?window_zoomed_flag,#{window_visible_layout},},;}'";
 
@@ -7500,12 +8450,12 @@ test "a current top/bottom or single-pane window sends today's resize whatever t
 
         try viewer.setClientSize(.{ .columns = 50, .rows = 25 }, TestAcceptPlainResize{});
         _ = testComplete(&viewer, testSplitSamples(1, false) ++
-            "\n%2;50;41;0;40;10;0;b5e5,50x41,0,0[50x20,0,0,2,50x20,0,21,3];a99f,50x41,0,0,2" ++
-            "\n%3;50;20;0;0;0;0;;\n%4;50;41;0;40;10;0;a9a1,50x41,0,0,4;");
+            "\n%2;50;41;0;0;0;40;10;0;b5e5,50x41,0,0[50x20,0,0,2,50x20,0,21,3];a99f,50x41,0,0,2" ++
+            "\n%3;50;20;0;0;0;0;0;0;;\n%4;50;41;0;0;0;40;10;0;a9a1,50x41,0,0,4;");
         _ = testComplete(&viewer, "");
         const actions = testComplete(&viewer, testSplitSamples(1, true) ++
-            "\n%2;50;25;0;24;26;0;ff71,50x25,0,0[50x12,0,0,2,50x12,0,13,3];b59f,50x25,0,0,2" ++
-            "\n%3;50;12;0;0;0;0;;\n%4;50;25;0;24;26;0;b5a1,50x25,0,0,4;");
+            "\n%2;50;25;0;0;0;24;26;0;ff71,50x25,0,0[50x12,0,0,2,50x12,0,13,3];b59f,50x25,0,0,2" ++
+            "\n%3;50;12;0;0;0;0;0;0;;\n%4;50;25;0;0;0;24;26;0;b5a1,50x25,0,0,4;");
         try expectNoRecapture(actions);
         try testing.expect(viewer.resize_inflight == null);
         for ([_]usize{ 2, 4 }) |id| {
@@ -7556,12 +8506,12 @@ fn testTwoWindows(viewer: *Viewer) !void {
 }
 
 /// `testTwoWindows`' samples: pane 1 then pane 2, at these rows.
-const test_one_6 = "%1;20;6;1;0;0;0;f15e,20x6,0,0,1;\n";
-const test_one_8 = "%1;20;8;1;0;0;0;f95e,20x8,0,0,1;\n";
-const test_one_10 = "%1;20;10;1;0;0;0;9ede,20x10,0,0,1;\n";
-const test_two_6 = "%2;20;6;1;0;0;0;f15f,20x6,0,0,2;";
-const test_two_8 = "%2;20;8;1;0;0;0;f95f,20x8,0,0,2;";
-const test_two_10 = "%2;20;10;1;0;0;0;9edf,20x10,0,0,2;";
+const test_one_6 = "%1;20;6;0;0;1;0;0;0;f15e,20x6,0,0,1;\n";
+const test_one_8 = "%1;20;8;0;0;1;0;0;0;f95e,20x8,0,0,1;\n";
+const test_one_10 = "%1;20;10;0;0;1;0;0;0;9ede,20x10,0,0,1;\n";
+const test_two_6 = "%2;20;6;0;0;1;0;0;0;f15f,20x6,0,0,2;";
+const test_two_8 = "%2;20;8;0;0;1;0;0;0;f95f,20x8,0,0,2;";
+const test_two_10 = "%2;20;10;0;0;1;0;0;0;9edf,20x10,0,0,2;";
 
 /// Panes 1 and 2 are live, in place and at these rows.
 fn expectTwoWindowRows(viewer: *const Viewer, rows: [2]size.CellCountInt) !void {
@@ -7748,7 +8698,7 @@ test "after a session change the old session's window size is cleared by id, the
     defer viewer.deinit();
     try testAttach(&viewer, "3.5a", "$1 @0 1 %0 50 41 a99d,50x41,0,0,0 a99d,50x41,0,0,0 zero", testStateLine(0, 50, 41));
     try viewer.setWindowSize(0, .{ .columns = 50, .rows = 25 }, TestAcceptResize{});
-    _ = testCompleteResize(&viewer, "%0;50;41;0;0;0;0;a99d,50x41,0,0,0;", "%0;50;25;0;0;0;0;b59d,50x25,0,0,0;", &.{});
+    _ = testCompleteResize(&viewer, "%0;50;41;0;0;0;0;0;0;a99d,50x41,0,0,0;", "%0;50;25;0;0;0;0;0;0;b59d,50x25,0,0,0;", &.{});
 
     // `tmux switch-client` run in a pane moves the client to another
     // session, and tmux keeps window 0's size.
@@ -7760,7 +8710,7 @@ test "after a session change the old session's window size is cleared by id, the
     try viewer.setWindowSize(1, .{ .columns = 50, .rows = 25 }, TestNoSubmit{});
     _ = testComplete(&viewer, testStateLine(1, 50, 41));
     for (0..4) |_| _ = testComplete(&viewer, "");
-    const sample = "%1;50;41;0;0;0;0;a99e,50x41,0,0,1;";
+    const sample = "%1;50;41;0;0;0;0;0;0;a99e,50x41,0,0,1;";
     const cleared = testCompleteResize(&viewer, sample, sample, &.{});
     try testing.expect(testCommandWith(cleared, "refresh-client -C @1:50x25") != null);
     try testing.expect(viewer.window_size_applied == null);
@@ -7773,8 +8723,8 @@ test "a one-pane window on the alternate screen follows a window size set and cl
     viewer.tmux_version = try testing.allocator.dupe(u8, "3.5a");
     try viewer.windows.append(testing.allocator, try testResizeWindow(0, test_zoomed_layouts[0], true));
     const pane = try testLivePane(&viewer, 0, 50, 41, testRows(0, 49, "\r\n") ++ "\x1b[?1049h\x1b[HALT");
-    const tall = "%0;50;41;3;0;10;1;a99d,50x41,0,0,0;";
-    const short = "%0;50;25;3;0;10;1;b59d,50x25,0,0,0;";
+    const tall = "%0;50;41;0;0;3;0;10;1;a99d,50x41,0,0,0;";
+    const short = "%0;50;25;0;0;3;0;10;1;b59d,50x25,0,0,0;";
 
     try viewer.setWindowSize(0, .{ .columns = 50, .rows = 25 }, TestAcceptResize{});
     try expectNoRecapture(testCompleteResize(&viewer, tall, short, &.{}));
@@ -7850,7 +8800,7 @@ fn testRecaptureWith(viewer: *Viewer, bytes: []const u8, screen: []const u8) !*V
     const pane = try testResizePane(viewer, 1, 3, bytes);
     try viewer.refreshPane(1, TestAcceptPause{});
     _ = testComplete(viewer, "");
-    _ = testComplete(viewer, "%1;20;3;3;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
+    _ = testComplete(viewer, "%1;20;3;0;0;off;3;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;2;;VT10x;zsh;/tmp");
     for ([_][]const u8{ "", "", screen, "", "" }) |reply| _ = testComplete(viewer, reply);
     try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
     return pane;

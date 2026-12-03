@@ -131,6 +131,10 @@ pub const ControlClient = struct {
     };
     pub const PaneInfo = struct {
         phase: PanePhase,
+
+        /// The pane's terminal in what its window shows, which isn't its
+        /// layout cell (see `Viewer.Pane.Rect`).
+        terminal: Viewer.Pane.Rect,
         current_command: []const u8,
         current_path: []const u8,
     };
@@ -203,6 +207,7 @@ pub const ControlClient = struct {
     ) ?PaneInfo {
         const pane = self.viewer.panes.get(pane_id) orelse return null;
         return .{
+            .terminal = pane.rect(),
             .phase = switch (pane.phase) {
                 .initial_hydrating => .hydrating,
 
@@ -761,14 +766,28 @@ pub const ControlClient = struct {
                 self: *Self,
                 input: Viewer.Input,
             ) Error!void {
-                for (self.client.viewer.next(input)) |action| switch (action) {
+                const viewer = &self.client.viewer;
+                for (viewer.next(input)) |action| switch (action) {
                     .command => |group| try self.enqueueGroup(group),
                     .exit => |reason| self.emitHost(.{ .exit = reason }),
-                    .windows => |windows| self.emitHost(.{ .windows = windows }),
+                    .windows => |windows| {
+                        // The host reads each pane's rectangle from this
+                        // topology.
+                        viewer.markRectsReported();
+                        self.emitHost(.{ .windows = windows });
+                    },
                     .pane_changed => |change| self.emitHost(.{
                         .pane_changed = change,
                     }),
                 };
+
+                // A pane's rectangle is part of the topology the host holds.
+                // tmux's state for a pane, a resize's samples, a recapture
+                // and the program's switch between screens change it without
+                // a layout change.
+                if (viewer.takePaneRectChanges() and self.client.state != .closed) {
+                    self.emitHost(.{ .windows = viewer.windows.items });
+                }
             }
 
             fn emitHost(self: *Self, action: Action) void {
@@ -1129,7 +1148,7 @@ test "control client hydration error skips only its group" {
     try client.consumeOutbound(client.outboundBytes().len);
     try client.feed(
         "%begin 4 4 1\n" ++
-            "%0;83;44;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;43;8,16;VT10x;sh;/tmp\n" ++
+            "%0;83;44;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;43;8,16;VT10x;sh;/tmp\n" ++
             "%end 4 4 1\n" ++
             "%begin 5 5 1\nfailed\n%error 5 5 1\n" ++
             "%begin 6 6 1\npending-host\n%end 6 6 1\n",
@@ -1333,8 +1352,8 @@ test "control client hydrates a pane tmux only skipped after other panes closed 
     // in one group. %1 closes before that group runs and %2 before the retry
     // of %2 and %3, so tmux skips every capture of %3 twice without ever
     // refusing one.
-    const state_0 = "%0;100;30;8;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;29;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;bash;/private/tmp";
-    const state_3 = "%3;100;30;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;29;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;sleep;/private/tmp";
+    const state_0 = "%0;100;30;0;0;off;8;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;29;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;bash;/private/tmp";
+    const state_3 = "%3;100;30;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;29;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;sleep;/private/tmp";
     try client.feed(
         "%window-renamed @0 bash\n%window-add @1\n" ++
             "%layout-change @1 527d,100x30,0,0[100x15,0,0,1,100x7,0,16,2,100x6,0,24,3] 527d,100x30,0,0[100x15,0,0,1,100x7,0,16,2,100x6,0,24,3] \n" ++
@@ -1359,8 +1378,8 @@ test "control client hydrates a pane tmux only skipped after other panes closed 
         "%layout-change @1 1d91,100x30,0,0[100x23,0,0,2,100x6,0,24,3] 1d91,100x30,0,0[100x23,0,0,2,100x6,0,24,3] \n" ++
             "%window-pane-changed @1 %2\n%window-renamed @1 sleep\n" ++
             "%begin 1792879759 292 1\n" ++ state_0 ++ "\n" ++
-            "%2;100;23;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;sleep;/private/tmp\n" ++
-            "%3;100;6;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;5;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;sleep;/private/tmp\n" ++
+            "%2;100;23;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;22;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;sleep;/private/tmp\n" ++
+            "%3;100;6;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;5;8,16,24,32,40,48,56,64,72,80,88,96;VT10x;sleep;/private/tmp\n" ++
             "%end 1792879759 292 1\n" ++
             "%begin 1792879759 293 1\ncan't find pane: %1\n%error 1792879759 293 1\n",
         &actions,
@@ -1782,7 +1801,7 @@ test "control client pane refresh preserves identity and output cut" {
 
     try client.feed(
         "%begin 9 9 1\n" ++
-            "%0;100;40;12;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;39;8,16;VT10x;nvim;/work/editor\n" ++
+            "%0;100;40;0;0;off;12;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;39;8,16;VT10x;nvim;/work/editor\n" ++
             "%end 9 9 1\n",
         &actions,
     );
@@ -1813,8 +1832,15 @@ test "control client pane refresh preserves identity and output cut" {
             "%begin 13 13 1\n%end 13 13 1\n",
         &actions,
     );
-    try testing.expectEqual(1, actions.records.items.len);
+    // The snapshot gave the mirror tmux's size for the pane, which the host
+    // is told with a topology.
+    try testing.expectEqual(2, actions.records.items.len);
     try testing.expectEqual(@as(usize, 0), actions.records.items[0].pane_changed);
+    try testing.expect(actions.records.items[1] == .windows);
+    try testing.expectEqual(
+        Viewer.Pane.Rect{ .x = 0, .y = 0, .columns = 100, .rows = 40 },
+        client.paneInfo(0).?.terminal,
+    );
     try testing.expectEqual(ControlClient.PanePhase.live, client.panePhase(0).?);
     actions.records.clearRetainingCapacity();
 
@@ -1831,6 +1857,66 @@ test "control client pane refresh preserves identity and output cut" {
     try testing.expectEqualStrings("file:///work", retained.terminal.getPwd().?);
     try testing.expectEqual(@as(u8, 10), retained.terminal.colors.background.get().?.r);
     try testing.expectEqual(@as(u8, 13), retained.terminal.colors.palette.current[3].r);
+}
+
+test "control client tells the host once when a pane's terminal moves in its cell" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openPaneTestClient(&client, &actions);
+
+    // Recapture the pane, whose 83x44 cell tmux has an 83x43 terminal in,
+    // from row `top`. The result is the topologies the host was sent.
+    const recapture = struct {
+        fn recapture(c: *ControlClient, a: *TestActions, comptime top: usize) !usize {
+            try c.refreshPane(0);
+            try c.consumeOutbound(c.outboundBytes().len);
+            try c.feed(
+                "%begin 9 9 1\n" ++
+                    std.fmt.comptimePrint("%0;83;43;0;{d};off;0;0;1;;;;0;1;4294967295;4294967295;", .{top}) ++
+                    "0;1;0;0;0;0;0;0;0;0;0;0;42;8,16;VT10x;sh;/tmp\n" ++
+                    "%end 9 9 1\n" ++
+                    "%begin 10 10 1\n%end 10 10 1\n" ++
+                    "%begin 11 11 1\n%end 11 11 1\n" ++
+                    "%begin 12 12 1\n%end 12 12 1\n" ++
+                    "%begin 13 13 1\n%end 13 13 1\n",
+                a,
+            );
+            try testing.expectEqual(ControlClient.PanePhase.live, c.panePhase(0).?);
+            var topologies: usize = 0;
+            for (a.records.items) |record| {
+                if (record == .windows) topologies += 1;
+            }
+            a.records.clearRetainingCapacity();
+            return topologies;
+        }
+    }.recapture;
+
+    // A pane status line at the top: the terminal starts a row into the
+    // cell. This first state also names the pane's command.
+    try testing.expect(try recapture(&client, &actions, 1) >= 1);
+    try testing.expectEqual(
+        Viewer.Pane.Rect{ .x = 0, .y = 1, .columns = 83, .rows = 43 },
+        client.paneInfo(0).?.terminal,
+    );
+
+    // The status line moves to the bottom: the same size, a row higher.
+    try testing.expectEqual(1, try recapture(&client, &actions, 0));
+    try testing.expectEqual(
+        Viewer.Pane.Rect{ .x = 0, .y = 0, .columns = 83, .rows = 43 },
+        client.paneInfo(0).?.terminal,
+    );
+
+    // The same place again is nothing to tell.
+    try testing.expectEqual(0, try recapture(&client, &actions, 0));
+
+    // Nor is output that leaves the pane where it is.
+    try client.feed("%output %0 text\n", &actions);
+    try testing.expectEqual(1, actions.records.items.len);
+    try testing.expect(actions.records.items[0] == .pane_changed);
 }
 
 test "control client refresh failure is pane local" {
@@ -1902,7 +1988,7 @@ test "control client recaptures fewer history rows after their reply is too larg
     const row5 = "\x1b[38;2;150;0;75m\x1b[48;2;0;150;0m▀\x1b[38;2;150;30;90m\x1b[48;2;25;150;10m▀\x1b[38;2;150;60;105m\x1b[48;2;50;150;20m▀\x1b[38;2;150;90;120m\x1b[48;2;75;150;30m▀\x1b[38;2;150;120;135m\x1b[48;2;100;150;40m▀\x1b[38;2;150;150;150m\x1b[48;2;125;150;50m▀";
     const row6 = "\x1b[38;2;180;0;90m\x1b[48;2;0;180;0m▀\x1b[38;2;180;30;105m\x1b[48;2;25;180;10m▀\x1b[38;2;180;60;120m\x1b[48;2;50;180;20m▀\x1b[38;2;180;90;135m\x1b[48;2;75;180;30m▀\x1b[38;2;180;120;150m\x1b[48;2;100;180;40m▀\x1b[38;2;180;150;165m\x1b[48;2;125;180;50m▀";
     const row7 = "\x1b[38;2;210;0;105m\x1b[48;2;0;210;0m▀\x1b[38;2;210;30;120m\x1b[48;2;25;210;10m▀\x1b[38;2;210;60;135m\x1b[48;2;50;210;20m▀\x1b[38;2;210;90;150m\x1b[48;2;75;210;30m▀\x1b[38;2;210;120;165m\x1b[48;2;100;210;40m▀\x1b[38;2;210;150;180m\x1b[48;2;125;210;50m▀";
-    const state = "%0;6;2;0;1;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;7;0;1;;VT10x;sleep;/private/tmp";
+    const state = "%0;6;2;0;0;off;0;1;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;7;0;1;;VT10x;sleep;/private/tmp";
     client.channel.parser.max_bytes = 1024;
 
     try openTraceStartupTestClient(
@@ -1988,7 +2074,7 @@ test "control client recaptures plain screens after their styled reply is too la
     // large and the plain one isn't.
     const row0 = "\x1b[38;2;0;0;0m\x1b[48;2;0;0;0m▀\x1b[38;2;0;30;15m\x1b[48;2;25;0;10m▀\x1b[38;2;0;60;30m\x1b[48;2;50;0;20m▀\x1b[38;2;0;90;45m\x1b[48;2;75;0;30m▀\x1b[38;2;0;120;60m\x1b[48;2;100;0;40m▀\x1b[38;2;0;150;75m\x1b[48;2;125;0;50m▀";
     const row1 = "\x1b[38;2;60;0;15m\x1b[48;2;0;60;0m▀\x1b[38;2;60;30;30m\x1b[48;2;25;60;10m▀\x1b[38;2;60;60;45m\x1b[48;2;50;60;20m▀\x1b[38;2;60;90;60m\x1b[48;2;75;60;30m▀\x1b[38;2;60;120;75m\x1b[48;2;100;60;40m▀\x1b[38;2;60;150;90m\x1b[48;2;125;60;50m▀";
-    const state = "%0;6;2;6;1;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;1;;VT10x;sleep;/private/tmp";
+    const state = "%0;6;2;0;0;off;6;1;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;1;;VT10x;sleep;/private/tmp";
     client.channel.parser.max_bytes = 256;
 
     try openTraceStartupTestClient(
@@ -2076,7 +2162,7 @@ test "control client reads past the rest of a pending escape sequence too large 
     );
     try client.consumeOutbound(client.outboundBytes().len);
     try client.feed(
-        "%begin 1792879997 279 1\n%0;6;2;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;1;;VT10x;zsh;/private/tmp\n%end 1792879997 279 1\n" ++
+        "%begin 1792879997 279 1\n%0;6;2;0;0;off;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;1;;VT10x;zsh;/private/tmp\n%end 1792879997 279 1\n" ++
             "%begin 1792879997 280 1\n\n%end 1792879997 280 1\n" ++
             "%begin 1792879997 281 1\n\n\n%end 1792879997 281 1\n" ++
             "%begin 1792879997 282 1\n\\033]2;" ++ "a" ** 300 ++ "\n%end 1792879997 282 1\n",
@@ -2122,7 +2208,7 @@ fn openDroppedPendingTestClient(
     );
     try client.consumeOutbound(client.outboundBytes().len);
     try client.feed(
-        "%begin 1792883185 280 1\n%0;20;4;0;1;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;3;8,16;VT10x;Python;/private/tmp\n%end 1792883185 280 1\n" ++
+        "%begin 1792883185 280 1\n%0;20;4;0;0;off;0;1;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;3;8,16;VT10x;Python;/private/tmp\n%end 1792883185 280 1\n" ++
             "%begin 1792883185 281 1\n\n%end 1792883185 281 1\n" ++
             "%begin 1792883185 282 1\nBEFORE    \n\n\n\n%end 1792883185 282 1\n" ++
             "%begin 1792883185 283 1\n",
