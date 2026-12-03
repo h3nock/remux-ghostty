@@ -53,9 +53,10 @@ pub const Producer = struct {
     write: ?WriteFn,
     userdata: ?*anyopaque,
 
-    /// The host's last resize. Its cell size goes into size reports, and a
-    /// resize that repeats it tells the program nothing new. Unknown until
-    /// the first resize: the configuration carries no pixel geometry.
+    /// The host's last resize. Size reports state it, whatever column count
+    /// the program switched the grid to, and a resize that repeats it tells
+    /// the program nothing new. Unknown until the first resize: the
+    /// configuration carries no pixel geometry.
     host_size: ?HostSize = null,
 
     const HostSize = struct { columns: u16, rows: u16, cell_width: u32, cell_height: u32 };
@@ -110,8 +111,8 @@ pub const Producer = struct {
         const self = fromHandler(handler);
         const host = self.host_size orelse return null;
         return .{
-            .rows = handler.terminal.rows,
-            .columns = handler.terminal.cols,
+            .rows = host.rows,
+            .columns = host.columns,
             .cell_width = host.cell_width,
             .cell_height = host.cell_height,
         };
@@ -1068,6 +1069,19 @@ test "terminal producer reports a resize to the columns a program switched to" {
 
     try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 132, 24, 9, 18));
     try testing.expectEqualStrings("\x1B[48;24;132;432;1188t", recorder.bytes.items);
+}
+
+test "terminal producer reports the host's size after a program switched columns" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?40h\x1B[?3h\x1B[?2048h"));
+    try testing.expectEqual(@as(u16, 132), producer.terminal.terminal.cols);
+    try testing.expectEqualStrings("\x1B[48;24;80;432;720t", recorder.bytes.items);
 }
 
 test "terminal producer reports no size for a resize to the same size" {

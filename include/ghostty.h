@@ -1486,7 +1486,7 @@ typedef struct {
   // answers no image query, as a terminal without the protocol does.
   bool kitty_graphics;
   // Optional. Without it the terminal answers nothing. With it, size reports
-  // use the cell size of the last resize and are not sent before one.
+  // state the last resize and are not sent before one.
   ghostty_terminal_producer_write_cb write;
   void* userdata;
 } ghostty_terminal_producer_config_s;
