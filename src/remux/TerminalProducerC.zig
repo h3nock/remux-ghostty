@@ -53,9 +53,12 @@ pub const Producer = struct {
     write: ?WriteFn,
     userdata: ?*anyopaque,
 
-    /// The cell size of the last resize, for size reports. Unknown until the
-    /// first resize: the configuration carries no pixel geometry.
-    cell_size: ?struct { width: u32, height: u32 } = null,
+    /// The host's last resize. Its cell size goes into size reports, and a
+    /// resize that repeats it tells the program nothing new. Unknown until
+    /// the first resize: the configuration carries no pixel geometry.
+    host_size: ?HostSize = null,
+
+    const HostSize = struct { columns: u16, rows: u16, cell_width: u32, cell_height: u32 };
 
     fn init(
         alloc: std.mem.Allocator,
@@ -105,12 +108,12 @@ pub const Producer = struct {
 
     fn sizeTrampoline(handler: *Handler) ?size_report.Size {
         const self = fromHandler(handler);
-        const cell = self.cell_size orelse return null;
+        const host = self.host_size orelse return null;
         return .{
             .rows = handler.terminal.rows,
             .columns = handler.terminal.cols,
-            .cell_width = cell.width,
-            .cell_height = cell.height,
+            .cell_width = host.cell_width,
+            .cell_height = host.cell_height,
         };
     }
 
@@ -182,12 +185,16 @@ pub const Producer = struct {
             .cell_size_px = .{ .width = cell_width_px, .height = cell_height_px },
         };
         // A change goes through the stream's handler, which writes the mode 2048
-        // report. The same grid and cell size tells the program nothing new.
-        const same_cell = if (self.cell_size) |cell|
-            cell.width == cell_width_px and cell.height == cell_height_px
-        else
-            false;
-        const unchanged = same_cell and terminal.cols == columns and terminal.rows == rows;
+        // report. The host's last size again tells the program nothing new; the
+        // grid may still differ from it, since a program can switch its own
+        // column count.
+        const host: HostSize = .{
+            .columns = columns,
+            .rows = rows,
+            .cell_width = cell_width_px,
+            .cell_height = cell_height_px,
+        };
+        const unchanged = if (self.host_size) |last| std.meta.eql(last, host) else false;
         (if (unchanged)
             terminal.resize(terminal.gpa(), size)
         else
@@ -201,7 +208,7 @@ pub const Producer = struct {
                 return .semantic_failure;
             },
         };
-        self.cell_size = .{ .width = cell_width_px, .height = cell_height_px };
+        self.host_size = host;
         return .ok;
     }
 };
@@ -1045,6 +1052,22 @@ test "terminal producer without kitty graphics holds none of an image command" {
 
     try testing.expectEqual(Result.ok, feedText(producer, "\x1b_Ga=t,f=24,i=31,s=1,v=1;AAAA"));
     try testing.expect(producer.stream.handler.apc_handler.state == .ignore);
+}
+
+test "terminal producer reports a resize to the columns a program switched to" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 9, 18));
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B[?2048h\x1B[?40h\x1B[?3h"));
+    try testing.expectEqual(@as(u16, 132), producer.terminal.terminal.cols);
+    recorder.clear();
+
+    try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 132, 24, 9, 18));
+    try testing.expectEqualStrings("\x1B[48;24;132;432;1188t", recorder.bytes.items);
 }
 
 test "terminal producer reports no size for a resize to the same size" {
