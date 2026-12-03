@@ -120,6 +120,10 @@ pub fn FormatStruct(comptime vars: []const Variable) type {
 pub const Variable = enum {
     /// 1 if pane is in alternate screen.
     alternate_on,
+    /// The pane's `alternate-screen` option: whether tmux switches the pane
+    /// to an alternate screen when its program asks for one. With it off
+    /// tmux keeps the normal screen and still passes the request on.
+    alternate_screen,
     /// Saved cursor X in alternate screen.
     alternate_saved_x,
     /// Saved cursor Y in alternate screen.
@@ -177,6 +181,15 @@ pub const Variable = enum {
     pane_width,
     /// Current pane height in cells.
     pane_height,
+    /// The column and row of the pane's top-left cell in its window. They
+    /// aren't those of the pane's layout cell where tmux keeps part of the
+    /// cell for itself, and a floating pane's can be negative.
+    pane_left,
+    pane_top,
+    /// Whether the pane's `pane-scrollbars` option gives it a scrollbar at
+    /// any time: any value but `off`. A tmux without the option, before 3.6,
+    /// expands it to nothing.
+    pane_scrollbars,
     /// Pane tab positions as a comma-separated list of 0-indexed column
     /// numbers (e.g., `8,16,24,32`). Empty string if no tabs are set.
     pane_tabs,
@@ -214,6 +227,7 @@ pub const Variable = enum {
     pub fn parse(comptime self: Variable, value: []const u8) !Type(self) {
         return switch (self) {
             .alternate_on,
+            .alternate_screen,
             .cursor_blinking,
             .cursor_flag,
             .insert_flag,
@@ -250,6 +264,8 @@ pub const Variable = enum {
                 return error.FormatError,
             .pane_width => try std.fmt.parseInt(usize, value, 10),
             .pane_height => try std.fmt.parseInt(usize, value, 10),
+            .pane_left, .pane_top => try std.fmt.parseInt(isize, value, 10),
+            .pane_scrollbars => value.len != 0 and !std.mem.eql(u8, value, "off"),
             .window_width => try std.fmt.parseInt(usize, value, 10),
             .window_height => try std.fmt.parseInt(usize, value, 10),
             .cursor_colour,
@@ -273,6 +289,8 @@ pub const Variable = enum {
             // tmux's level is the program's only while tmux tracks the mode and
             // the pane shows the program rather than a mode's screen.
             .pane_key_mode => "#{?pane_in_mode,,#{?#{==:#{extended-keys},off},,#{pane_key_mode}}}",
+            .alternate_screen => "#{alternate-screen}",
+            .pane_scrollbars => "#{pane-scrollbars}",
             inline else => |tag| "#{" ++ @tagName(tag) ++ "}",
         };
     }
@@ -280,6 +298,7 @@ pub const Variable = enum {
     pub fn Type(comptime self: Variable) type {
         return switch (self) {
             .alternate_on,
+            .alternate_screen,
             .cursor_blinking,
             .cursor_flag,
             .insert_flag,
@@ -291,9 +310,11 @@ pub const Variable = enum {
             .mouse_standard_flag,
             .mouse_utf8_flag,
             .origin_flag,
+            .pane_scrollbars,
             .window_active,
             .wrap_flag,
             => bool,
+            .pane_left, .pane_top => isize,
             .alternate_saved_x,
             .alternate_saved_y,
             .cursor_x,
@@ -533,6 +554,14 @@ test "parse pane dimensions" {
     try testing.expectEqual(24, try Variable.parse(.pane_height, "24"));
     try testing.expectError(error.InvalidCharacter, Variable.parse(.pane_width, "80px"));
     try testing.expectError(error.Overflow, Variable.parse(.pane_height, "-1"));
+    try testing.expectEqual(-17, try Variable.parse(.pane_left, "-17"));
+    try testing.expectEqual(3, try Variable.parse(.pane_top, "3"));
+    try testing.expectEqualStrings("#{alternate-screen}", Variable.query(.alternate_screen));
+    try testing.expectEqualStrings("#{pane-scrollbars}", Variable.query(.pane_scrollbars));
+    try testing.expect(try Variable.parse(.pane_scrollbars, "on"));
+    try testing.expect(try Variable.parse(.pane_scrollbars, "modal"));
+    try testing.expect(!try Variable.parse(.pane_scrollbars, "off"));
+    try testing.expect(!try Variable.parse(.pane_scrollbars, ""));
 }
 
 test "parse cursor_colour" {

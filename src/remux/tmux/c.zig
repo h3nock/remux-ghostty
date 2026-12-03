@@ -93,6 +93,10 @@ pub const PaneRecord = extern struct {
     y: usize,
     width: usize,
     height: usize,
+    terminal_x: usize,
+    terminal_y: usize,
+    columns: usize,
+    rows: usize,
     phase: PanePhase,
     current_command: Bytes,
     current_path: Bytes,
@@ -607,6 +611,10 @@ fn visitLayout(
                     .y = layout.y,
                     .width = layout.width,
                     .height = layout.height,
+                    .terminal_x = info.terminal.x,
+                    .terminal_y = info.terminal.y,
+                    .columns = info.terminal.columns,
+                    .rows = info.terminal.rows,
                     .current_command = .fromSlice(info.current_command),
                     .current_path = .fromSlice(info.current_path),
                     .phase = switch (info.phase) {
@@ -1343,7 +1351,7 @@ test "tmux C client pane refresh boundary" {
     try feedTest(
         &client,
         "%begin 9 9 1\n" ++
-            "%0;100;40;0;0;1;block;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;39;8,16;VT10x;nvim;/work/editor\n" ++
+            "%0;100;40;0;0;off;0;0;1;block;;0;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;39;8,16;VT10x;nvim;/work/editor\n" ++
             "%end 9 9 1\n" ++
             "%begin 10 10 1\n%end 10 10 1\n" ++
             "%begin 11 11 1\n%end 11 11 1\n" ++
@@ -1355,9 +1363,15 @@ test "tmux C client pane refresh boundary" {
     try testing.expectEqual(Result.invalid_input, ghostty_tmux_client_end_render_hold(null, 0));
     try testing.expectEqual(Result.pane_unknown, ghostty_tmux_client_end_render_hold(&client, 99));
     try testing.expectEqual(Result.ok, ghostty_tmux_client_end_render_hold(&client, 0));
-    try testing.expectEqual(2, context.topology_count);
+    // One topology for the state reply's command and path, and one for the
+    // grid the refresh's snapshot gave the mirror when it was applied.
+    try testing.expectEqual(3, context.topology_count);
     try testing.expectEqual(2, context.record_count);
     const record = context.records[1].value.pane;
+    try testing.expectEqual(83, record.width);
+    try testing.expectEqual(44, record.height);
+    try testing.expectEqual(100, record.columns);
+    try testing.expectEqual(40, record.rows);
     try testing.expectEqualStrings("nvim", try record.current_command.slice());
     try testing.expectEqualStrings("/work/editor", try record.current_path.slice());
     try testing.expectEqual(
@@ -1411,6 +1425,101 @@ test "tmux C client window size boundary" {
     try testing.expectEqual(Result.unsupported, ghostty_tmux_client_clear_window_size(&client));
 }
 
+test "tmux C client topology carries a pane's terminal apart from its cell" {
+    const testing = std.testing;
+    var context: TestContext = .{};
+    var client = try Client.init(testing.allocator, testConfig(&context));
+    defer client.deinit();
+    context.client = &client;
+
+    try feedTest(&client, "%begin 1 1 0\n%end 1 1 0\n%session-changed $42 main\n");
+    try consumeAllTest(&client);
+    try feedTest(
+        &client,
+        "%begin 2 2 1\n3.8\n%end 2 2 1\n" ++
+            "%begin 3 3 1\n" ++
+            "$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell\n" ++
+            "%end 3 3 1\n",
+    );
+    try consumeAllTest(&client);
+
+    // Until tmux's state for the pane arrives, its mirror has its cell's size.
+    try testing.expectEqual(1, context.topology_count);
+    var pane = context.records[1].value.pane;
+    try testing.expectEqual(83, pane.columns);
+    try testing.expectEqual(44, pane.rows);
+    try testing.expectEqual(0, pane.terminal_x);
+    try testing.expectEqual(0, pane.terminal_y);
+
+    // With pane-border-status top and a scrollbar on the left, tmux keeps
+    // the cell's first row and column: the terminal is 82x43, a row down and
+    // a column right. The pane's command and path are the ones the host
+    // already has: only the terminal's rectangle makes this topology.
+    const state = "%0;82;43;1;1;on;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;42;8,16;VT10x;;";
+    try feedTest(&client, "%begin 4 4 1\n" ++ state ++ "\n%end 4 4 1\n");
+    try testing.expectEqual(2, context.topology_count);
+    try testing.expectEqual(TopologyRecordTag.pane, context.records[1].tag);
+    pane = context.records[1].value.pane;
+    try testing.expectEqual(0, pane.x);
+    try testing.expectEqual(0, pane.y);
+    try testing.expectEqual(83, pane.width);
+    try testing.expectEqual(44, pane.height);
+    try testing.expectEqual(1, pane.terminal_x);
+    try testing.expectEqual(1, pane.terminal_y);
+    try testing.expectEqual(82, pane.columns);
+    try testing.expectEqual(43, pane.rows);
+
+    // The same rectangle again makes no topology.
+    try feedTest(
+        &client,
+        "%begin 5 5 1\n%end 5 5 1\n" ++
+            "%begin 6 6 1\n%end 6 6 1\n" ++
+            "%begin 7 7 1\n%end 7 7 1\n" ++
+            "%begin 8 8 1\n%end 8 8 1\n",
+    );
+    try testing.expectEqual(2, context.topology_count);
+}
+
+test "tmux C client topology follows a scrollbar pane onto the alternate screen" {
+    const testing = std.testing;
+    var context: TestContext = .{};
+    var client = try Client.init(testing.allocator, testConfig(&context));
+    defer client.deinit();
+    context.client = &client;
+
+    try feedTest(&client, "%begin 1 1 0\n%end 1 1 0\n%session-changed $42 main\n");
+    try consumeAllTest(&client);
+
+    // pane-scrollbars on: 82 columns in an 83-column cell.
+    const state = "%0;82;44;0;0;on;0;0;1;;;;0;1;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;43;8,16;VT10x;;";
+    try feedTest(
+        &client,
+        "%begin 2 2 1\n3.8\n%end 2 2 1\n" ++
+            "%begin 3 3 1\n" ++
+            "$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 shell\n" ++
+            "%end 3 3 1\n" ++
+            "%begin 4 4 1\n" ++ state ++ "\n%end 4 4 1\n" ++
+            "%begin 5 5 1\n%end 5 5 1\n" ++
+            "%begin 6 6 1\n%end 6 6 1\n" ++
+            "%begin 7 7 1\n%end 7 7 1\n" ++
+            "%begin 8 8 1\n%end 8 8 1\n",
+    );
+    try consumeAllTest(&client);
+    try testing.expectEqual(82, context.records[1].value.pane.columns);
+    const before = context.topology_count;
+
+    // The program's switch is output, not a layout change, and the host is
+    // told the pane's new grid with it.
+    try feedTest(&client, "%output %0 \\033[?1049h\n");
+    try testing.expectEqual(before + 1, context.topology_count);
+    try testing.expectEqual(83, context.records[1].value.pane.width);
+    try testing.expectEqual(83, context.records[1].value.pane.columns);
+
+    try feedTest(&client, "%output %0 \\033[?1049l\n");
+    try testing.expectEqual(before + 2, context.topology_count);
+    try testing.expectEqual(82, context.records[1].value.pane.columns);
+}
+
 test "tmux C client topology and retained terminal lifetime" {
     const testing = std.testing;
     var context: TestContext = .{ .retain_pane_id = 0 };
@@ -1453,6 +1562,8 @@ test "tmux C client topology and retained terminal lifetime" {
     try testing.expectEqual(0, first.y);
     try testing.expectEqual(83, first.width);
     try testing.expectEqual(20, first.height);
+    try testing.expectEqual(83, first.columns);
+    try testing.expectEqual(20, first.rows);
     try testing.expectEqual(PanePhase.hydrating, first.phase);
 
     try testing.expectEqual(TopologyRecordTag.pane, context.records[2].tag);

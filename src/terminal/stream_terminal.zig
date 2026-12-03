@@ -321,6 +321,13 @@ pub const Handler = struct {
         /// releases its hold can't freeze the screen.
         render_hold: ?*const fn (*Handler, bool) void,
 
+        /// Called when VT input has switched between the primary and the
+        /// alternate screen, before anything after that sequence is
+        /// processed. A terminal that mirrors another one can use it to
+        /// take the size the other gives the new screen, and to tell a
+        /// switch the other makes from one it doesn't.
+        screen_switched: ?*const fn (*Handler, ScreenSwitch) void = null,
+
         /// No effects means that the stream effectively becomes readonly
         /// that only affects pure terminal state and ignores all side
         /// effects beyond that.
@@ -720,6 +727,7 @@ pub const Handler = struct {
             .full_reset => {
                 // A reset turns off synchronized output, ending its hold.
                 const sync = self.terminal.modes.get(.synchronized_output);
+                const alternate = self.terminal.screens.active_key == .alternate;
                 self.terminal.fullReset();
                 if (sync) self.renderHold(false);
 
@@ -732,6 +740,9 @@ pub const Handler = struct {
                 self.programStatusReport(.{ .state = .clear });
 
                 if (self.effects.reset) |func| func(self);
+                if (alternate) {
+                    if (self.effects.screen_switched) |func| func(self, .reset);
+                }
             },
             .start_hyperlink => try self.terminal.screens.active.startHyperlink(value.uri, value.id),
             .end_hyperlink => self.terminal.screens.active.endHyperlink(),
@@ -1959,6 +1970,30 @@ pub const Handler = struct {
         }
     }
 
+    /// What switched the screens. See `Effects.screen_switched`.
+    pub const ScreenSwitch = enum {
+        /// A screen mode (47, 1047 or 1049) the program set or reset.
+        mode,
+
+        /// A full reset (RIS) on the alternate screen, which leaves the
+        /// terminal on the primary one.
+        reset,
+    };
+
+    /// Switch screens as the mode asks, and report a switch. See
+    /// `Effects.screen_switched`.
+    fn switchScreenMode(
+        self: *Handler,
+        mode: Terminal.SwitchScreenMode,
+        enabled: bool,
+    ) !void {
+        const before = self.terminal.screens.active_key;
+        try self.terminal.switchScreenMode(mode, enabled);
+        if (self.terminal.screens.active_key == before) return;
+        const func = self.effects.screen_switched orelse return;
+        func(self, .mode);
+    }
+
     /// Report that a render hold began or ended. See `Effects.render_hold`.
     inline fn renderHold(self: *Handler, held: bool) void {
         const func = self.effects.render_hold orelse return;
@@ -1993,9 +2028,9 @@ pub const Handler = struct {
                 self.terminal.scrolling_region.right = self.terminal.cols - 1;
             },
 
-            .alt_screen_legacy => try self.terminal.switchScreenMode(.@"47", enabled),
-            .alt_screen => try self.terminal.switchScreenMode(.@"1047", enabled),
-            .alt_screen_save_cursor_clear_enter => try self.terminal.switchScreenMode(.@"1049", enabled),
+            .alt_screen_legacy => try self.switchScreenMode(.@"47", enabled),
+            .alt_screen => try self.switchScreenMode(.@"1047", enabled),
+            .alt_screen_save_cursor_clear_enter => try self.switchScreenMode(.@"1049", enabled),
 
             .save_cursor => if (enabled) {
                 self.terminal.saveCursor();
