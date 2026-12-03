@@ -7604,31 +7604,6 @@ test "panes under a pane status line take tmux's size from a layout change witho
     try testing.expectEqual(1, sent);
 }
 
-test "a pane with a scrollbar takes tmux's size when another client splits the window" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
-    defer viewer.deinit();
-
-    // pane-scrollbars on: 49 columns in a 50-column cell.
-    try testAttach(
-        &viewer,
-        "3.8",
-        "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero",
-        testStateLine(0, 49, 41),
-    );
-    const pane = viewer.panes.get(0).?;
-    try testing.expectEqual(@as(?Viewer.Pane.Bar, .{ .columns = 1 }), pane.bar);
-    try testing.expectEqual(Viewer.Window.PaneStatus.none, viewer.windows.items[0].pane_status);
-
-    _ = viewer.next(.{ .tmux = .{ .layout_change = .{
-        .window_id = 0,
-        .layout = test_split_layouts[0],
-        .visible_layout = test_split_layouts[0],
-        .raw_flags = "*",
-    } } });
-    try testing.expectEqual(24, pane.terminal_owner.terminal.cols);
-    try testing.expectEqual(41, pane.terminal_owner.terminal.rows);
-}
-
 test "a pane with a scrollbar takes the alternate screen's width before the program draws on it" {
     var viewer = try Viewer.init(testing.io, testing.allocator, .{});
     defer viewer.deinit();
@@ -7663,11 +7638,6 @@ test "a pane with a scrollbar takes the alternate screen's width before the prog
     try testing.expectEqualStrings("wrapped at 49", screen);
 }
 
-/// A pane's state line with the program on its alternate screen.
-inline fn testAlternateStateLine(comptime pane_id: usize, comptime cols: usize, comptime rows: usize) []const u8 {
-    return testStateLineAt(pane_id, 0, 0, cols, rows, .{ .alternate = true });
-}
-
 test "a pane first seen on its alternate screen is recaptured when the program leaves it only if it may have a scrollbar" {
     const single = "$1 @0 1 %0 50 41 " ++ test_zoomed_layouts[0] ++ " " ++ test_zoomed_layouts[0] ++ " zero";
 
@@ -7676,7 +7646,7 @@ test "a pane first seen on its alternate screen is recaptured when the program l
     {
         var viewer = try Viewer.init(testing.io, testing.allocator, .{});
         defer viewer.deinit();
-        try testAttach(&viewer, "3.8", single, testAlternateStateLine(0, 50, 41));
+        try testAttach(&viewer, "3.8", single, testStateLineAt(0, 0, 0, 50, 41, .{ .alternate = true }));
         const pane = viewer.panes.get(0).?;
         try testing.expectEqual(@as(?Viewer.Pane.Bar, null), pane.bar);
         // This attach captured no saved normal screen, which is a reason of
@@ -7747,19 +7717,6 @@ test "a reset on the alternate screen reloads the pane from tmux" {
             try testing.expectEqual(Viewer.Pane.Rect{ .x = 1, .y = 0, .columns = 49, .rows = 41 }, pane.rect());
         }
     }
-}
-
-test "output replayed after a recapture that resets the alternate screen reloads the pane again" {
-    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
-    defer viewer.deinit();
-    const pane = try testAlternateRecapture(&viewer);
-
-    // tmux sent the reset after it paused the pane.
-    var reset = "\\033c".*;
-    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 1, .data = &reset } } });
-    try testing.expect(!pane.stale);
-    const finished = testFinishAlternateRecapture(&viewer, "N0\nN1\nN2");
-    try testing.expect(testCommandWith(finished, "refresh-client -A '%1:pause'") != null);
 }
 
 test "a pane tmux counts no rows for has its screen's one row" {

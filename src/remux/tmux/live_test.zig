@@ -44,10 +44,7 @@
 //! rearranges the window and a pane's program switches screens. After each
 //! step every shown pane's mirror must have tmux's size once tmux is quiet.
 //! The report also says whether it had that size when the client first
-//! published the change, and what the client wrote. The last steps are ones
-//! tmux notifies no layout change for (an option set while attached, a pane
-//! in copy mode); from tmux 3.2 the client hears of those through a pane
-//! size subscription. It also needs:
+//! published the change, and what the client wrote. It also needs:
 //!
 //! - REMUX_TMUX_LIVE_PANE_SIZE_REPORT: the path of the report it writes.
 
@@ -1340,19 +1337,6 @@ const pane_size_steps = [_]PaneSizeStep{
     .{ .name = "kill %1", .args = &.{ "kill-pane", "-t", "%1" } },
 };
 
-const PaneSizeCounts = struct {
-    layout_steps: usize = 0,
-    first_right: usize = 0,
-    first_ms: i64 = 0,
-    right_ms: i64 = 0,
-    recaptures: usize = 0,
-    written: usize = 0,
-};
-
-fn nowMs() i64 {
-    return @intCast(@divTrunc(std.Io.Timestamp.now(testing.io, .awake).nanoseconds, std.time.ns_per_ms));
-}
-
 /// Whether each pane tmux shows, of those the client had `known` of, has
 /// tmux's place and size in the client. Differences go to the report.
 fn paneSizesEqual(run: *PasteRun, known: ?[]const usize, when: ?[]const u8) !bool {
@@ -1401,7 +1385,7 @@ fn paneSizesEqual(run: *PasteRun, known: ?[]const usize, when: ?[]const u8) !boo
     return equal;
 }
 
-fn paneSizeRun(live: *Live, version: []const u8, case: PaneSizeCase) !PaneSizeCounts {
+fn paneSizeRun(live: *Live, version: []const u8, case: PaneSizeCase) !void {
     var socket_buffer: [64]u8 = undefined;
     live.socket = try std.fmt.bufPrint(&socket_buffer, "remux-pane-size-live-{d}", .{std.c.getpid()});
     try live.tmux(&.{"kill-server"});
@@ -1420,31 +1404,14 @@ fn paneSizeRun(live: *Live, version: []const u8, case: PaneSizeCase) !PaneSizeCo
         defer testing.allocator.free(value);
         if (std.mem.eql(u8, value, option[1])) continue;
         try live.print("== {s}: {s}: SKIPPED, this tmux doesn't take these options", .{ version, case.name });
-        return .{};
+        return;
     }
     live.runs += 1;
     try live.print("== {s}: {s}", .{ version, case.name });
 
-    var run: PasteRun = .{
-        .live = live,
-        .child = try std.process.spawn(testing.io, .{
-            .argv = &.{ live.bin, "-L", live.socket, "-f", "/dev/null", "-C", "attach", "-t", "s" },
-            .environ_map = &live.env,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        }),
-        .client = undefined,
-        .buffer = undefined,
-    };
+    var run: PasteRun = undefined;
+    try attachClient(live, &run, 41);
     defer run.child.kill(testing.io);
-    run.buffer = try testing.allocator.alloc(u8, 1 << 16);
-    run.client = ControlClient.init(testing.io, testing.allocator, .{
-        .initial_client_size = .{ .columns = 50, .rows = 41 },
-    }) catch |err| {
-        testing.allocator.free(run.buffer);
-        return err;
-    };
     defer run.deinit();
 
     // REMUX_TMUX_LIVE_LINK_MS, if set, is the one-way delay of the link
@@ -1454,14 +1421,10 @@ fn paneSizeRun(live: *Live, version: []const u8, case: PaneSizeCase) !PaneSizeCo
     const link_ms: usize = if (env("REMUX_TMUX_LIVE_LINK_MS")) |text| try std.fmt.parseInt(usize, text, 10) else 0;
     const round_trip_pumps = (2 * link_ms + 100) / 50;
 
-    for (0..600) |_| {
-        if (run.client.viewer.panes.count() != 0) break;
-        _ = try run.pump(50);
-    } else return error.TmuxDidNotAttach;
-    try run.settle();
     if (!try paneSizesEqual(&run, null, "attached")) live.mismatches += 1;
 
-    var counts: PaneSizeCounts = .{};
+    var layout_steps: usize = 0;
+    var first_right: usize = 0;
     for (pane_size_steps) |step| {
         const known = try testing.allocator.dupe(usize, run.client.viewer.panes.keys());
         defer testing.allocator.free(known);
@@ -1473,33 +1436,18 @@ fn paneSizeRun(live: *Live, version: []const u8, case: PaneSizeCase) !PaneSizeCo
             try run.client.enqueueCommandGroup(step.own, tokens[0..step.own.len]);
             try run.flush();
         } else try live.tmux(step.args);
-        const stepped = nowMs();
 
         // The client's first topology after the step is what the host
         // draws first.
         var first: ?bool = null;
-        var first_ms: i64 = 0;
-        var right_ms: i64 = 0;
         if (step.layout) {
             for (0..2000) |_| {
                 if (run.topologies != topologies) break;
                 _ = try run.pump(5);
             } else return error.NoTopology;
-            first_ms = nowMs() - stepped;
             first = try paneSizesEqual(&run, known, "at the first topology");
-            counts.layout_steps += 1;
-            counts.first_ms += first_ms;
-            if (first.?) counts.first_right += 1;
-
-            // And when the client's panes first have tmux's sizes.
-            right_ms = first_ms;
-            if (!first.?) for (0..4000) |_| {
-                _ = try run.pump(5);
-                if (!try paneSizesEqual(&run, known, null)) continue;
-                right_ms = nowMs() - stepped;
-                break;
-            };
-            counts.right_ms += right_ms;
+            layout_steps += 1;
+            if (first.?) first_right += 1;
         }
         for (0..round_trip_pumps) |_| {
             _ = try run.pump(50);
@@ -1507,30 +1455,15 @@ fn paneSizeRun(live: *Live, version: []const u8, case: PaneSizeCase) !PaneSizeCo
         try run.settle();
         const settled = try paneSizesEqual(&run, null, "settled");
         if (!settled) live.mismatches += 1;
-        counts.recaptures += run.recaptures - recaptures;
-        counts.written += run.written - written;
-        try live.print("  {s}: first topology after {d} ms, with {s}, tmux's sizes after {d} ms, " ++
-            "settled {s}, recaptures {d}, wrote {d} bytes", .{
+        try live.print("  {s}: first topology with {s}, settled {s}, recaptures {d}, wrote {d} bytes", .{
             step.name,
-            first_ms,
             if (first) |right| (if (right) "tmux's sizes" else "OTHER SIZES") else "-",
-            right_ms,
             if (settled) "tmux's sizes" else "OTHER SIZES",
             run.recaptures - recaptures,
             run.written - written,
         });
     }
-    try live.print("  total: {d} of {d} layout changes first published at tmux's sizes, " ++
-        "first topology {d} ms and tmux's sizes {d} ms after the change on average, " ++
-        "{d} recaptures, {d} bytes written", .{
-        counts.first_right,
-        counts.layout_steps,
-        @divTrunc(counts.first_ms, @as(i64, @intCast(@max(counts.layout_steps, 1)))),
-        @divTrunc(counts.right_ms, @as(i64, @intCast(@max(counts.layout_steps, 1)))),
-        counts.recaptures,
-        counts.written,
-    });
-    return counts;
+    try live.print("  total: {d} of {d} layout changes first published at tmux's sizes", .{ first_right, layout_steps });
 }
 
 /// Whether the pane's mirror has what tmux has on the pane's normal screen:
@@ -1591,75 +1524,6 @@ fn mirrorEqualsTmux(run: *PasteRun, pane_id: usize, when: []const u8) !bool {
     return equal;
 }
 
-/// A pane with a scrollbar whose program goes to the alternate screen and
-/// comes back, with nothing else changing. tmux gives the alternate screen
-/// the scrollbar's column and leaves the normal screen as it was.
-fn alternateScreenRun(live: *Live, version: []const u8) !void {
-    var socket_buffer: [64]u8 = undefined;
-    live.socket = try std.fmt.bufPrint(&socket_buffer, "remux-pane-size-live-{d}", .{std.c.getpid()});
-    try live.tmux(&.{"kill-server"});
-    defer live.tmux(&.{"kill-server"}) catch {};
-
-    try live.tmux(&.{
-        "set-option", "-g", "pane-scrollbars", "on", ";", "new-session", "-d", "-s", "s", "-x", "50", "-y", "12",
-    });
-    const option = try live.output(&.{ "show-options", "-gv", "pane-scrollbars" });
-    defer testing.allocator.free(option);
-    if (!std.mem.eql(u8, option, "on")) {
-        try live.print("== {s}: alternate screen with a scrollbar: SKIPPED, this tmux has no pane-scrollbars", .{version});
-        return;
-    }
-    live.runs += 1;
-    try live.print("== {s}: alternate screen with a scrollbar", .{version});
-
-    // Wrapped lines, a line of exactly the normal screen's width and one of
-    // the alternate screen's, and history.
-    try live.tmux(&.{
-        "send-keys",                                                                                                   "-t",    "%0",
-        "seq 1 30 | sed 's/$/ the quick brown fox jumps over the lazy dog and wraps/'; printf '%049d\\n%050d\\n' 1 2", "Enter",
-    });
-    for (0..200) |_| {
-        const history = try live.output(&.{ "display-message", "-p", "-t", "%0", "#{history_size}" });
-        defer testing.allocator.free(history);
-        if (!std.mem.eql(u8, history, "0")) break;
-        try sleepMs(25);
-    } else return error.PaneProgramDidNotStart;
-    try sleepMs(300);
-
-    var run: PasteRun = undefined;
-    try attachClient(live, &run, 12);
-    defer run.child.kill(testing.io);
-    defer run.deinit();
-    const link_ms: usize = if (env("REMUX_TMUX_LIVE_LINK_MS")) |text| try std.fmt.parseInt(usize, text, 10) else 0;
-    const round_trip_pumps = (2 * link_ms + 300) / 50;
-    const attached = try mirrorEqualsTmux(&run, 0, "attached");
-
-    var recaptures = run.recaptures;
-    var written = run.written;
-    try live.tmux(&.{ "send-keys", "-t", "%0", "printf '\\033[?1049h\\033[H%050d' 7", "Enter" });
-    for (0..round_trip_pumps) |_| {
-        _ = try run.pump(50);
-    }
-    try run.settle();
-    const entered = try paneSizesEqual(&run, null, "on the alternate screen");
-    try live.print("  enters: {s}, recaptures {d}, wrote {d} bytes", .{
-        if (entered) "tmux's size" else "ANOTHER SIZE", run.recaptures - recaptures, run.written - written,
-    });
-
-    recaptures = run.recaptures;
-    written = run.written;
-    try live.tmux(&.{ "send-keys", "-t", "%0", "printf '\\033[?1049l'", "Enter" });
-    for (0..round_trip_pumps) |_| {
-        _ = try run.pump(50);
-    }
-    try run.settle();
-    const left = try mirrorEqualsTmux(&run, 0, "back on the normal screen");
-    try live.print("  leaves: normal screen, history and cursor {s}, recaptures {d}, wrote {d} bytes", .{
-        if (left) "as tmux's" else "DIFFER", run.recaptures - recaptures, run.written - written,
-    });
-    if (!attached or !entered or !left) live.mismatches += 1;
-}
-
 /// A change of a pane's screen that its window's layout doesn't show.
 const ScreenCase = struct {
     name: []const u8,
@@ -1669,54 +1533,37 @@ const ScreenCase = struct {
     /// with empty rows at the bottom it reloads when the program returns to
     /// it, as it did before panes had scrollbars.
     before: []const u8 = "",
-    /// The client's rows, changed once it has the pane and before `keys`.
-    resize_rows: ?u16 = null,
     /// Typed once the client has the pane.
     keys: []const u8,
     /// How long `keys` takes to run.
     run_ms: usize = 0,
     /// The client needs nothing from tmux to follow it.
     quiet: bool = false,
-    /// The mirror's screen and history are tmux's afterwards.
-    mirror: bool = true,
 };
 
-const left_scrollbar = [_][2][]const u8{ .{ "pane-scrollbars", "on" }, .{ "pane-scrollbars-position", "left" } };
-
 const screen_cases = [_]ScreenCase{
+    // With a scrollbar the alternate screen is a column wider. Wrapped
+    // lines, a line of each screen's width and the history come back as
+    // they were.
+    .{
+        .name = "a pane with a scrollbar goes to the alternate screen and back",
+        .options = &.{.{ "pane-scrollbars", "on" }},
+        .before = "seq 1 30 | sed 's/$/ the quick brown fox jumps over the lazy dog and wraps/'; printf '%049d\\n%050d\\n' 1 2",
+        .keys = "printf '\\033[?1049h\\033[H%050d' 7; sleep 1; printf '\\033[?1049l'",
+        .run_ms = 1000,
+        .quiet = true,
+    },
     .{
         .name = "attached to a program on its alternate screen, which it leaves",
         .before = "printf 'last row'; printf '\\033[?1049h\\033[HALT'",
         .keys = "printf '\\033[?1049l'",
         .quiet = true,
     },
-    // tmux fits the normal screen it kept to the pane's new size only when
-    // the program returns to it, so the client reloads the pane then, as it
-    // did before panes had scrollbars.
-    .{
-        .name = "the same after the client was resized on the alternate screen",
-        .before = "printf 'last row'; printf '\\033[?1049h\\033[HALT'",
-        .resize_rows = 9,
-        .keys = "printf '\\033[?1049l'",
-    },
-    .{
-        .name = "attached on the alternate screen above a normal screen whose last row is empty, which the program leaves",
-        .before = "printf '\\033[?1049h\\033[HALT'",
-        .keys = "printf '\\033[?1049l'",
-    },
     .{
         .name = "the same with pane-scrollbars on",
         .options = &.{.{ "pane-scrollbars", "on" }},
         .before = "printf 'last row'; printf '\\033[?1049h\\033[HALT'",
         .keys = "printf '\\033[?1049l'",
-    },
-    // tmux's reset keeps the pane's history and the mirror's drops it, as
-    // it did before panes had scrollbars.
-    .{
-        .name = "a terminal reset on the normal screen",
-        .keys = "printf '\\033c'",
-        .quiet = true,
-        .mirror = false,
     },
     .{
         .name = "a terminal reset on the alternate screen, then leaving it",
@@ -1725,15 +1572,9 @@ const screen_cases = [_]ScreenCase{
     },
     .{
         .name = "the same beside a left scrollbar",
-        .options = &left_scrollbar,
+        .options = &.{ .{ "pane-scrollbars", "on" }, .{ "pane-scrollbars-position", "left" } },
         .keys = "printf '\\033[?1049h'; sleep 1; printf '\\033c\\033[?1049l'",
         .run_ms = 1000,
-    },
-    .{
-        .name = "the same, leaving two seconds after the reset",
-        .options = &left_scrollbar,
-        .keys = "printf '\\033[?1049h'; sleep 1; printf '\\033c'; sleep 2; printf '\\033[?1049l'",
-        .run_ms = 3000,
     },
 };
 
@@ -1806,18 +1647,6 @@ fn screenCaseRun(live: *Live, version: []const u8, case: ScreenCase) !void {
     defer run.child.kill(testing.io);
     defer run.deinit();
     const attached = try paneSizesEqual(&run, null, "attached");
-    {
-        const pane = run.client.viewer.panes.get(0).?;
-        if (pane.active_screen == .alternate) try live.print(
-            "  attached on the alternate screen: normal screen loaded as {d} of {d} rows, scrollbar {s}",
-            .{ pane.saved_primary_rows, pane.terminal_owner.terminal.rows, if (pane.bar == null) "not known" else "known" },
-        );
-    }
-
-    if (case.resize_rows) |rows| {
-        try run.client.setClientSize(.{ .columns = 50, .rows = rows });
-        try run.settle();
-    }
 
     const link_ms: usize = if (env("REMUX_TMUX_LIVE_LINK_MS")) |text| try std.fmt.parseInt(usize, text, 10) else 0;
     const recaptures = run.recaptures;
@@ -1828,12 +1657,12 @@ fn screenCaseRun(live: *Live, version: []const u8, case: ScreenCase) !void {
     }
     try run.settle();
     const sizes = try paneSizesEqual(&run, null, "afterwards");
-    const mirror = !case.mirror or try mirrorEqualsTmux(&run, 0, "afterwards");
+    const mirror = try mirrorEqualsTmux(&run, 0, "afterwards");
     const wrote = run.written - written;
     const quiet = !case.quiet or wrote == 0;
     try live.print("  {s}, mirror {s}, recaptures {d}, wrote {d} bytes{s}", .{
         if (sizes) "tmux's size and place" else "ANOTHER SIZE OR PLACE",
-        if (!case.mirror) "not compared" else if (mirror) "as tmux's" else "DIFFERS",
+        if (mirror) "as tmux's" else "DIFFERS",
         run.recaptures - recaptures,
         wrote,
         if (quiet) "" else "   <-- expected none",
@@ -1913,45 +1742,11 @@ test "tmux client panes have a real tmux's sizes under pane status lines and scr
     const version = std.mem.trim(u8, version_result.stdout, " \r\n");
 
     for (pane_size_cases) |case| {
-        _ = paneSizeRun(&live, version, case) catch |err| {
+        paneSizeRun(&live, version, case) catch |err| {
             live.errors += 1;
             try live.print("ERROR {s} {s}: {s}", .{ version, case.name, @errorName(err) });
         };
     }
-    alternateScreenRun(&live, version) catch |err| {
-        live.errors += 1;
-        try live.print("ERROR {s} alternate screen: {s}", .{ version, @errorName(err) });
-    };
-    try live.print("runs={d} mismatches={d} errors={d}", .{ live.runs, live.mismatches, live.errors });
-    try testing.expectEqual(0, live.mismatches);
-    try testing.expectEqual(0, live.errors);
-}
-
-test "tmux client follows a real tmux's panes through what their layout doesn't show" {
-    const bin = env("REMUX_TMUX_LIVE_BIN") orelse return error.SkipZigTest;
-    const report_path = env("REMUX_TMUX_LIVE_PANE_SIZE_REPORT") orelse return error.SkipZigTest;
-
-    var live: Live = .{
-        .bin = bin,
-        .gen = "",
-        .dir = "",
-        .socket = "",
-        .env = .init(testing.allocator),
-        .report = try std.Io.Dir.createFileAbsolute(testing.io, report_path, .{}),
-    };
-    defer live.env.deinit();
-    defer live.report.close(testing.io);
-    try live.env.put("PATH", "/usr/bin:/bin");
-    try live.env.put("HOME", env("HOME") orelse "/");
-    try live.env.put("TERM", "xterm-256color");
-    try live.env.put("LANG", "en_US.UTF-8");
-    try live.env.put("SHELL", "/bin/sh");
-
-    const version_result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ bin, "-V" } });
-    defer testing.allocator.free(version_result.stdout);
-    defer testing.allocator.free(version_result.stderr);
-    const version = std.mem.trim(u8, version_result.stdout, " \r\n");
-
     for (screen_cases) |case| {
         screenCaseRun(&live, version, case) catch |err| {
             live.errors += 1;

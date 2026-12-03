@@ -187,7 +187,7 @@ pub const Variable = enum {
     pane_left,
     pane_top,
     /// Whether the pane's `pane-scrollbars` option gives it a scrollbar at
-    /// any time: `on` or `modal`. A tmux without the option, before 3.6,
+    /// any time: any value but `off`. A tmux without the option, before 3.6,
     /// expands it to nothing.
     pane_scrollbars,
     /// Pane tab positions as a comma-separated list of 0-indexed column
