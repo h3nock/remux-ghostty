@@ -1478,6 +1478,28 @@ typedef void (*ghostty_terminal_producer_write_cb)(void*,
                                                    const uint8_t*,
                                                    size_t);
 
+// One form of what a program writes to a clipboard: its MIME type and its
+// data, neither NUL-terminated.
+typedef struct {
+  const char* mime;
+  size_t mime_len;
+  const uint8_t* data;
+  size_t data_len;
+} ghostty_terminal_producer_clipboard_content_s;
+
+// Receives a program's write to a clipboard: the clipboard it names and the
+// forms it sent, borrowed for the call. OSC 52 and OSC 1337 Copy send one,
+// text/plain; a kitty clipboard protocol (OSC 5522) write sends one per MIME
+// type; none clears the clipboard. Returns whether the host took the write,
+// which a kitty clipboard protocol program is told through the write
+// callback. It runs only during ghostty_terminal_producer_feed and
+// _resize_and_feed, under the terminal's lock, as the write callback does.
+typedef bool (*ghostty_terminal_producer_clipboard_write_cb)(
+    void*,
+    ghostty_clipboard_e,
+    const ghostty_terminal_producer_clipboard_content_s*,
+    size_t);
+
 typedef struct {
   uint16_t columns;
   uint16_t rows;
@@ -1488,7 +1510,16 @@ typedef struct {
   // Optional. Without it the terminal answers nothing. With it, size reports
   // state the last resize and are not sent before one.
   ghostty_terminal_producer_write_cb write;
+  // Passed to both callbacks.
   void* userdata;
+  // Optional. Without it the terminal takes no clipboard write: OSC 52 and
+  // OSC 1337 Copy writes are dropped and a kitty clipboard protocol write is
+  // refused. A program never reads the host's clipboard either way.
+  ghostty_terminal_producer_clipboard_write_cb clipboard_write;
+  // The most decoded bytes one kitty clipboard protocol write may gather;
+  // more fails it (EFBIG) before it reaches clipboard_write. OSC 52 writes
+  // are bounded by the length of an escape sequence instead.
+  size_t clipboard_write_max_bytes;
 } ghostty_terminal_producer_config_s;
 
 // Renderer-only surface over an externally supplied ghostty_terminal_t.
@@ -1621,8 +1652,8 @@ typedef struct {
 } ghostty_terminal_surface_config_s;
 
 // Returns the default producer configuration: 80 columns, 24 rows, 10,000
-// bytes of scrollback, kitty graphics on and no write callback. Zero max_scrollback disables
-// scrollback.
+// bytes of scrollback, kitty graphics on, no callbacks and a 64 MiB kitty
+// clipboard write limit. Zero max_scrollback disables scrollback.
 GHOSTTY_API ghostty_terminal_producer_config_s
 ghostty_terminal_producer_config_new(void);
 // Creates a new terminal and its persistent VT parser without a PTY,

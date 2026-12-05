@@ -11,6 +11,8 @@ const TerminalStream = stream_terminal.Stream;
 const Handler = stream_terminal.Handler;
 const size_report = @import("../terminal/size_report.zig");
 const Terminal = @import("../terminal/Terminal.zig");
+const clipboard = @import("../terminal/clipboard.zig");
+const kitty_clipboard = @import("../terminal/kitty/clipboard.zig");
 const build_options = @import("terminal_options");
 
 pub const Result = enum(c_int) {
@@ -33,11 +35,41 @@ pub const Config = extern struct {
     /// terminal answers nothing.
     write: ?WriteFn = null,
     userdata: ?*anyopaque = null,
+    /// Called with each write a program makes to a clipboard. Without it the
+    /// terminal takes none: OSC 52 and OSC 1337 Copy writes are dropped and a
+    /// kitty clipboard protocol (OSC 5522) write is refused.
+    clipboard_write: ?ClipboardWriteFn = null,
+    /// The most decoded bytes one kitty clipboard protocol write may gather;
+    /// more fails it (EFBIG) before it reaches clipboard_write. OSC 52 writes
+    /// are bounded by the length of an escape sequence instead.
+    clipboard_write_max_bytes: usize = kitty_clipboard.max_write_size,
 };
 
 /// Runs during a feed, resize or resize and feed, under the terminal's lock.
 /// The bytes are borrowed for the call.
 pub const WriteFn = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
+
+/// One form of what a program writes to a clipboard: its MIME type and its
+/// data, neither NUL-terminated.
+pub const ClipboardContent = extern struct {
+    mime: [*]const u8,
+    mime_len: usize,
+    data: [*]const u8,
+    data_len: usize,
+};
+
+/// Receives a program's write to a clipboard: the clipboard it names and the
+/// forms it sent, borrowed for the call. OSC 52 and OSC 1337 Copy send one,
+/// text/plain; a kitty clipboard protocol write sends one per MIME type; none
+/// clears the clipboard. Returns whether the host took the write, which a
+/// kitty clipboard protocol program is told through the write callback. It
+/// runs during a feed, under the terminal's lock.
+pub const ClipboardWriteFn = *const fn (
+    ?*anyopaque,
+    clipboard.Location,
+    [*]const ClipboardContent,
+    usize,
+) callconv(.c) bool;
 
 pub const Producer = struct {
     alloc: std.mem.Allocator,
@@ -52,6 +84,7 @@ pub const Producer = struct {
 
     write: ?WriteFn,
     userdata: ?*anyopaque,
+    clipboard_write: ?ClipboardWriteFn,
 
     /// The host's last resize. Size reports state it, whatever column count
     /// the program switched the grid to, and a resize that repeats it tells
@@ -81,6 +114,7 @@ pub const Producer = struct {
             .stream = terminal.terminal.vtStream(),
             .write = config.write,
             .userdata = config.userdata,
+            .clipboard_write = config.clipboard_write,
         };
         // Off, an image command is dropped as its bytes arrive: none of it is
         // buffered, decoded or answered.
@@ -89,6 +123,11 @@ pub const Producer = struct {
         if (config.write != null) {
             self.stream.handler.effects.write_pty = &writeTrampoline;
             self.stream.handler.effects.size = &sizeTrampoline;
+        }
+        // No clipboard_read effect: a program never reads the host's clipboard.
+        if (config.clipboard_write != null) {
+            self.stream.handler.effects.clipboard_write = &clipboardWriteTrampoline;
+            self.stream.handler.kitty_clipboard_write_max_bytes = config.clipboard_write_max_bytes;
         }
         return self;
     }
@@ -105,6 +144,29 @@ pub const Producer = struct {
         // reflect what the program wrote, so neither may its answers.
         if (handler.semantic_failure or data.len == 0) return;
         func(self.userdata, data.ptr, data.len);
+    }
+
+    fn clipboardWriteTrampoline(handler: *Handler, write: clipboard.Write) void {
+        const self = fromHandler(handler);
+        const func = self.clipboard_write orelse return write.reply(.unsupported);
+        // As for answers: the terminal may not reflect what the program wrote.
+        if (handler.semantic_failure) return write.reply(.denied);
+        // A write holds at most one form per MIME type and alias.
+        var forms: [kitty_clipboard.max_write_mimes + kitty_clipboard.max_write_aliases]ClipboardContent = undefined;
+        if (write.contents.len > forms.len) return write.reply(.io_error);
+        for (forms[0..write.contents.len], write.contents) |*form, content| {
+            form.* = .{
+                .mime = content.mime.ptr,
+                .mime_len = content.mime.len,
+                .data = content.data.ptr,
+                .data_len = content.data.len,
+            };
+        }
+        if (func(self.userdata, write.location, &forms, write.contents.len)) {
+            write.reply(.{ .success = .{} });
+        } else {
+            write.reply(.denied);
+        }
     }
 
     fn sizeTrampoline(handler: *Handler) ?size_report.Size {
@@ -341,6 +403,16 @@ test "terminal producer C ABI matches ghostty header" {
         @as(c_int, c.GHOSTTY_TERMINAL_PRODUCER_RESULT_SEMANTIC_FAILURE),
     );
     try expectStructLayout(Config, c.ghostty_terminal_producer_config_s);
+    try expectStructLayout(ClipboardContent, c.ghostty_terminal_producer_clipboard_content_s);
+    // The callback is handed the stream's location as the header's enum.
+    try testing.expectEqual(@sizeOf(c_int), @sizeOf(c.ghostty_clipboard_e));
+    inline for (.{
+        .{ clipboard.Location.standard, c.GHOSTTY_CLIPBOARD_STANDARD },
+        .{ clipboard.Location.selection, c.GHOSTTY_CLIPBOARD_SELECTION },
+        .{ clipboard.Location.primary, c.GHOSTTY_CLIPBOARD_PRIMARY },
+    }) |pair| {
+        try testing.expectEqual(@as(c_int, @intFromEnum(pair[0])), @as(c_int, pair[1]));
+    }
 }
 
 test "terminal producer C defaults and validation" {
@@ -350,6 +422,8 @@ test "terminal producer C defaults and validation" {
     try testing.expectEqual(@as(u16, 80), defaults.columns);
     try testing.expectEqual(@as(u16, 24), defaults.rows);
     try testing.expectEqual(@as(usize, 10_000), defaults.max_scrollback);
+    try testing.expect(defaults.clipboard_write == null);
+    try testing.expectEqual(@as(usize, 64 * 1024 * 1024), defaults.clipboard_write_max_bytes);
 
     var out: ?*Producer = undefined;
     try testing.expectEqual(
@@ -1099,4 +1173,178 @@ test "terminal producer reports no size for a resize to the same size" {
     try testing.expectEqual(@as(usize, 0), recorder.calls);
     try testing.expectEqual(Result.ok, ghostty_terminal_producer_resize(producer, 80, 24, 10, 20));
     try testing.expectEqualStrings("\x1B[48;24;80;480;800t", recorder.bytes.items);
+}
+
+/// Records what a producer's terminal writes back and each clipboard write it
+/// passes on: the clipboard named, and each form as "mime=data", joined by "|".
+const ClipboardRecorder = struct {
+    replies: std.ArrayList(u8) = .empty,
+    writes: usize = 0,
+    location: clipboard.Location = .standard,
+    forms: std.ArrayList(u8) = .empty,
+    /// What the host answers.
+    takes: bool = true,
+
+    fn write(userdata: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
+        const self: *ClipboardRecorder = @ptrCast(@alignCast(userdata.?));
+        self.replies.appendSlice(std.testing.allocator, data[0..len]) catch @panic("out of memory");
+    }
+
+    fn clipboardWrite(
+        userdata: ?*anyopaque,
+        location: clipboard.Location,
+        forms: [*]const ClipboardContent,
+        count: usize,
+    ) callconv(.c) bool {
+        const self: *ClipboardRecorder = @ptrCast(@alignCast(userdata.?));
+        self.writes += 1;
+        self.location = location;
+        self.forms.clearRetainingCapacity();
+        for (forms[0..count], 0..) |form, index| {
+            if (index > 0) self.append("|");
+            self.append(form.mime[0..form.mime_len]);
+            self.append("=");
+            self.append(form.data[0..form.data_len]);
+        }
+        return self.takes;
+    }
+
+    fn append(self: *ClipboardRecorder, bytes: []const u8) void {
+        self.forms.appendSlice(std.testing.allocator, bytes) catch @panic("out of memory");
+    }
+
+    fn config(self: *ClipboardRecorder) Config {
+        return .{ .write = &write, .userdata = self, .clipboard_write = &clipboardWrite };
+    }
+
+    fn clear(self: *ClipboardRecorder) void {
+        self.replies.clearRetainingCapacity();
+        self.forms.clearRetainingCapacity();
+        self.writes = 0;
+    }
+
+    fn deinit(self: *ClipboardRecorder) void {
+        self.replies.deinit(std.testing.allocator);
+        self.forms.deinit(std.testing.allocator);
+    }
+};
+
+test "terminal producer passes a program's clipboard writes to its host" {
+    const testing = std.testing;
+    var recorder: ClipboardRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    for ([_]struct { sequence: []const u8, location: clipboard.Location, forms: []const u8 }{
+        .{ .sequence = "\x1B]52;c;aGVsbG8=\x07", .location = .standard, .forms = "text/plain=hello" },
+        .{ .sequence = "\x1B]52;0;aGk=\x1B\\", .location = .standard, .forms = "text/plain=hi" },
+        .{ .sequence = "\x1B]52;p;aGk=\x07", .location = .primary, .forms = "text/plain=hi" },
+        .{ .sequence = "\x1B]52;s;aGk=\x07", .location = .selection, .forms = "text/plain=hi" },
+        // Bytes that aren't text are the host's to judge.
+        .{ .sequence = "\x1B]52;c;/w==\x07", .location = .standard, .forms = "text/plain=\xff" },
+        .{ .sequence = "\x1B]1337;Copy=:aVRlcm0y\x1B\\", .location = .standard, .forms = "text/plain=iTerm2" },
+        // An empty payload clears the clipboard: no form.
+        .{ .sequence = "\x1B]52;c;\x07", .location = .standard, .forms = "" },
+    }) |case| {
+        recorder.clear();
+        try testing.expectEqual(Result.ok, feedText(producer, case.sequence));
+        try testing.expectEqual(@as(usize, 1), recorder.writes);
+        try testing.expectEqual(case.location, recorder.location);
+        try testing.expectEqualStrings(case.forms, recorder.forms.items);
+        // OSC 52 has no answer.
+        try testing.expectEqualStrings("", recorder.replies.items);
+    }
+
+    // Every write in a feed is passed on, in order.
+    recorder.clear();
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B]52;c;YQ==\x07\x1B]52;c;Yg==\x07"));
+    try testing.expectEqual(@as(usize, 2), recorder.writes);
+    try testing.expectEqualStrings("text/plain=b", recorder.forms.items);
+}
+
+test "terminal producer never answers a program's clipboard read" {
+    const testing = std.testing;
+    var recorder: ClipboardRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B]52;c;?\x07\x1B]52;p;?\x1B\\"));
+    try testing.expectEqual(@as(usize, 0), recorder.writes);
+    try testing.expectEqualStrings("", recorder.replies.items);
+    // The kitty clipboard protocol has a status for it, the refusal.
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B]5522;type=read;dGV4dC9wbGFpbg==\x1B\\"));
+    try testing.expectEqual(@as(usize, 0), recorder.writes);
+    try testing.expectEqualStrings("\x1B]5522;type=read:status=EPERM\x1B\\", recorder.replies.items);
+}
+
+test "terminal producer tells a kitty clipboard program whether its host took the write" {
+    const testing = std.testing;
+    var recorder: ClipboardRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    const text = "\x1B]5522;type=write\x1B\\" ++
+        "\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;R2hvc3R0eQ==\x1B\\" ++ // text/plain "Ghostty"
+        "\x1B]5522;type=wdata\x1B\\";
+    try testing.expectEqual(Result.ok, feedText(producer, text));
+    try testing.expectEqual(@as(usize, 1), recorder.writes);
+    try testing.expectEqual(clipboard.Location.standard, recorder.location);
+    try testing.expectEqualStrings("text/plain=Ghostty", recorder.forms.items);
+    try testing.expectEqualStrings("\x1B]5522;type=write:status=DONE\x1B\\", recorder.replies.items);
+
+    recorder.clear();
+    recorder.takes = false;
+    try testing.expectEqual(Result.ok, feedText(producer, text));
+    try testing.expectEqual(@as(usize, 1), recorder.writes);
+    try testing.expectEqualStrings("\x1B]5522;type=write:status=EPERM\x1B\\", recorder.replies.items);
+
+    // Each MIME type is a form of its own, in the order sent.
+    recorder.clear();
+    recorder.takes = true;
+    try testing.expectEqual(Result.ok, feedText(
+        producer,
+        "\x1B]5522;type=write\x1B\\" ++
+            "\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;YQ==\x1B\\" ++ // text/plain "a"
+            "\x1B]5522;type=wdata:mime=dGV4dC9odG1s;PGI+aGk8L2I+\x1B\\" ++ // text/html "<b>hi</b>"
+            "\x1B]5522;type=wdata\x1B\\",
+    ));
+    try testing.expectEqualStrings("text/plain=a|text/html=<b>hi</b>", recorder.forms.items);
+}
+
+test "terminal producer refuses a kitty clipboard write over its limit" {
+    const testing = std.testing;
+    var recorder: ClipboardRecorder = .{};
+    defer recorder.deinit();
+    var config = recorder.config();
+    config.clipboard_write_max_bytes = 7;
+    const producer = try newProducer(config);
+    defer ghostty_terminal_producer_free(producer);
+
+    const write = "\x1B]5522;type=write\x1B\\";
+    const commit = "\x1B]5522;type=wdata\x1B\\";
+    try testing.expectEqual(Result.ok, feedText(producer, write ++ "\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;R2hvc3R0eQ==\x1B\\" ++ commit));
+    try testing.expectEqualStrings("text/plain=Ghostty", recorder.forms.items);
+
+    recorder.clear();
+    // "Ghostty!", one byte over.
+    try testing.expectEqual(Result.ok, feedText(producer, write ++ "\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;R2hvc3R0eSE=\x1B\\" ++ commit));
+    try testing.expectEqual(@as(usize, 0), recorder.writes);
+    try testing.expectEqualStrings("\x1B]5522;type=write:status=EFBIG\x1B\\", recorder.replies.items);
+}
+
+test "terminal producer without a clipboard callback takes no clipboard write" {
+    const testing = std.testing;
+    var recorder: ReplyRecorder = .{};
+    defer recorder.deinit();
+    const producer = try newProducer(recorder.config());
+    defer ghostty_terminal_producer_free(producer);
+
+    try testing.expect(producer.stream.handler.effects.clipboard_write == null);
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B]52;c;aGVsbG8=\x07"));
+    try testing.expectEqual(@as(usize, 0), recorder.calls);
+    try testing.expectEqual(Result.ok, feedText(producer, "\x1B]5522;type=write\x1B\\"));
+    try testing.expectEqualStrings("\x1B]5522;type=write:status=ENOSYS\x1B\\", recorder.bytes.items);
 }
