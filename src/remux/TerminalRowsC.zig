@@ -4,10 +4,12 @@
 //! A host showing part of a terminal's history fills a second terminal, one
 //! without a renderer, with more of that history. It reads both as text, finds
 //! where the first one's oldest row falls in the second, and has the rows above
-//! that place copied into the first. They go into new pages joined above the
-//! existing ones, so existing pages and every pin into them keep their
-//! identity: the rows a renderer shows and the selection stay on their rows,
-//! now further from the top.
+//! that place copied into the first. When the place falls inside a row, the
+//! row's part before it is copied as a row of its own, so the text above the
+//! place is the second terminal's, neither repeated nor cut. The rows go into
+//! new pages joined above the existing ones, so existing pages and every pin
+//! into them keep their identity: the rows a renderer shows and the selection
+//! stay on their rows, now further from the top.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -15,6 +17,8 @@ const global = @import("../global.zig");
 const String = @import("../main_c.zig").String;
 const SharedTerminal = @import("Shared.zig");
 const PageFormatter = @import("../terminal/formatter.zig").PageFormatter;
+const pagepkg = @import("../terminal/page.zig");
+const CellCountInt = @import("../terminal/size.zig").CellCountInt;
 
 /// ghostty_terminal_rows_info_s
 pub const RowsInfo = extern struct {
@@ -82,10 +86,40 @@ fn readRows(
     return text;
 }
 
+/// The cell at which `offset` bytes of row `y`'s line in `readRows`'s text
+/// end. The plain formatter writes a row's cells from the left: a character
+/// as its codepoints in UTF-8 (U+FFFD for one that has none), an empty cell
+/// as a space when text follows it, and a wide character's spacer as nothing.
+/// Null unless the bytes end where a cell starts and text is left after it.
+fn joinCell(page: *const pagepkg.Page, y: usize, offset: usize) ?CellCountInt {
+    const cells = page.getCells(page.getRow(y));
+    var bytes: usize = 0;
+    for (cells, 0..) |*cell, x| {
+        switch (cell.wide) {
+            .spacer_tail, .spacer_head => continue,
+            .narrow, .wide => {},
+        }
+        if (bytes >= offset) {
+            if (bytes != offset or !pagepkg.Cell.hasTextAny(cells[x..])) return null;
+            return @intCast(x);
+        }
+        if (!cell.hasText()) {
+            bytes += 1;
+            continue;
+        }
+        bytes += std.unicode.utf8CodepointSequenceLength(cell.codepoint()) catch 3;
+        if (cell.hasGrapheme()) for (page.lookupGrapheme(cell).?) |cp| {
+            bytes += std.unicode.utf8CodepointSequenceLength(cp) catch 3;
+        };
+    }
+    return null;
+}
+
 fn prepend(
     destination: *SharedTerminal,
     source: *SharedTerminal,
     rows: usize,
+    offset: usize,
     expected_top: u64,
     out: *Prepended,
 ) PrependResult {
@@ -100,7 +134,10 @@ fn prepend(
     const dst_screen = destination.terminal.screens.get(.primary).?;
     const src = &src_screen.pages;
     const dst = &dst_screen.pages;
-    if (rows > src.total_rows) return .invalid_input;
+    // The whole rows, and with an offset the start of the row after them.
+    if (rows > src.total_rows or (offset > 0 and rows == src.total_rows))
+        return .invalid_input;
+    const added = rows + @intFromBool(offset > 0);
 
     // The host placed these rows from both primary screens' text. The place
     // holds only while both show that screen at one width and the
@@ -109,7 +146,16 @@ fn prepend(
         destination.terminal.screens.active_key != .primary or
         src.cols != dst.cols or
         dst.pages.first.?.serial != expected_top) return .refused;
-    if (rows == 0) return .ok;
+    if (added == 0) return .ok;
+
+    const newest = src.pin(.{ .screen = .{ .y = @intCast(added - 1) } }).?;
+    const join: CellCountInt = if (offset == 0) 0 else join: {
+        var page = newest.node.pagePreservingState(src_screen.alloc) catch
+            return .out_of_memory;
+        defer page.deinit();
+        break :join joinCell(page.page(), newest.y, offset) orelse
+            return .invalid_input;
+    };
 
     // A viewport at the top follows the top, which moves above it, so once
     // rows are added it is pinned to the row it showed.
@@ -125,9 +171,9 @@ fn prepend(
     };
 
     // Newest first, so a copy that stops leaves the rows next to the old top.
-    const newest = src.pin(.{ .screen = .{ .y = @intCast(rows - 1) } }).?;
     var chunks = newest.pageIterator(.left_up, null);
-    while (chunks.next()) |chunk| {
+    var partial = offset > 0;
+    while (chunks.next()) |chunk| : (partial = false) {
         const count = chunk.end - chunk.start;
         var allocation = dst.allocatePage(chunk.node.capacity()) catch
             return .out_of_memory;
@@ -139,8 +185,19 @@ fn prepend(
             var preserved = chunk.node.pagePreservingState(src_screen.alloc) catch
                 return .out_of_memory;
             defer preserved.deinit();
-            page.cloneFrom(preserved.page(), chunk.start, chunk.end) catch
+            const src_page = preserved.page();
+            const whole = if (partial) chunk.end - 1 else chunk.end;
+            page.cloneFrom(src_page, chunk.start, whole) catch
                 return .out_of_memory;
+            // The row the join falls in, up to the join, ending in a hard
+            // break: the rest of it begins the destination's first row.
+            if (partial) {
+                const src_row = src_page.getRow(whole);
+                const dst_row = page.getRow(whole - chunk.start);
+                page.clonePartialRowFrom(src_page, dst_row, src_row, 0, join) catch
+                    return .out_of_memory;
+                dst_row.wrap_continuation = src_row.wrap_continuation;
+            }
         }
         allocation.finalize(.prepend, .{}) catch |err| switch (err) {
             error.MaxSizeExceeded, error.MaxLinesExceeded => {
@@ -173,6 +230,7 @@ pub export fn ghostty_terminal_prepend_rows(
     destination: ?*SharedTerminal,
     source: ?*SharedTerminal,
     rows: usize,
+    offset: usize,
     expected_top: u64,
     out_ptr: ?*Prepended,
 ) PrependResult {
@@ -181,7 +239,7 @@ pub export fn ghostty_terminal_prepend_rows(
     const dst = destination orelse return .invalid_input;
     const src = source orelse return .invalid_input;
     if (dst == src) return .invalid_input;
-    return prepend(dst, src, rows, expected_top, out);
+    return prepend(dst, src, rows, offset, expected_top, out);
 }
 
 const testing = std.testing;
@@ -393,7 +451,7 @@ fn expectPrependKeeps(viewport: Viewport, compressed: bool) !void {
     var out: Prepended = undefined;
     try testing.expectEqual(
         PrependResult.ok,
-        ghostty_terminal_prepend_rows(destination, source, added, info.top, &out),
+        ghostty_terminal_prepend_rows(destination, source, added, 0, info.top, &out),
     );
     try testing.expectEqual(Prepended{ .rows = added, .limited = false }, out);
     pages.assertIntegrity();
@@ -458,7 +516,7 @@ test "prepend stops at the destination's history limit and reports what it added
         defer unchanged.deinit();
         try testing.expectEqual(
             PrependResult.ok,
-            ghostty_terminal_prepend_rows(destination, source, added, info.top, &out),
+            ghostty_terminal_prepend_rows(destination, source, added, 0, info.top, &out),
         );
         try testing.expectEqual(Prepended{ .rows = 0, .limited = true }, out);
         try unchanged.expect(destination);
@@ -474,7 +532,7 @@ test "prepend stops at the destination's history limit and reports what it added
     try testing.expectEqual(pages.page_size + 2 * item, pages.limits.max(.bytes));
     try testing.expectEqual(
         PrependResult.ok,
-        ghostty_terminal_prepend_rows(destination, source, added, info.top, &out),
+        ghostty_terminal_prepend_rows(destination, source, added, 0, info.top, &out),
     );
     try testing.expectEqual(Prepended{ .rows = fits, .limited = true }, out);
     pages.assertIntegrity();
@@ -510,7 +568,7 @@ test "prepend refuses rows that no longer fit the destination" {
         defer unchanged.deinit();
         try testing.expectEqual(
             PrependResult.refused,
-            ghostty_terminal_prepend_rows(destination, source, 600, unchanged.info.top, &out),
+            ghostty_terminal_prepend_rows(destination, source, 600, 0, unchanged.info.top, &out),
         );
         try testing.expectEqual(Prepended{}, out);
         try unchanged.expect(destination);
@@ -525,7 +583,7 @@ test "prepend refuses rows that no longer fit the destination" {
         defer unchanged.deinit();
         try testing.expectEqual(
             PrependResult.refused,
-            ghostty_terminal_prepend_rows(destination, narrower, 600, unchanged.info.top, &out),
+            ghostty_terminal_prepend_rows(destination, narrower, 600, 0, unchanged.info.top, &out),
         );
         try testing.expectEqual(Prepended{}, out);
         try unchanged.expect(destination);
@@ -552,7 +610,7 @@ test "prepend refuses rows that no longer fit the destination" {
         defer unchanged.deinit();
         try testing.expectEqual(
             PrependResult.refused,
-            ghostty_terminal_prepend_rows(destination, source, 600, info.top, &out),
+            ghostty_terminal_prepend_rows(destination, source, 600, 0, info.top, &out),
         );
         try testing.expectEqual(Prepended{}, out);
         try unchanged.expect(destination);
@@ -571,29 +629,180 @@ test "prepend rejects invalid input" {
     defer unchanged.deinit();
     var out: Prepended = undefined;
 
-    for ([_]struct { ?*SharedTerminal, ?*SharedTerminal, usize }{
-        .{ null, source, 1 },
-        .{ destination, null, 1 },
-        .{ destination, destination, 1 },
-        .{ destination, source, 21 },
+    // The source's rows are "row0" to "row19".
+    for ([_]struct { ?*SharedTerminal, ?*SharedTerminal, usize, usize }{
+        .{ null, source, 1, 0 },
+        .{ destination, null, 1, 0 },
+        .{ destination, destination, 1, 0 },
+        .{ destination, source, 21, 0 },
+        .{ destination, source, 20, 1 },
+        .{ destination, source, 0, 4 },
+        .{ destination, source, 0, 40 },
     }) |c| {
         out = .{ .rows = 7, .limited = true };
         try testing.expectEqual(
             PrependResult.invalid_input,
-            ghostty_terminal_prepend_rows(c[0], c[1], c[2], info.top, &out),
+            ghostty_terminal_prepend_rows(c[0], c[1], c[2], c[3], info.top, &out),
         );
         try testing.expectEqual(Prepended{}, out);
     }
     try testing.expectEqual(
         PrependResult.invalid_input,
-        ghostty_terminal_prepend_rows(destination, source, 1, info.top, null),
+        ghostty_terminal_prepend_rows(destination, source, 1, 0, info.top, null),
     );
     try testing.expectEqual(
         PrependResult.ok,
-        ghostty_terminal_prepend_rows(destination, source, 0, info.top, &out),
+        ghostty_terminal_prepend_rows(destination, source, 0, 0, info.top, &out),
     );
     try testing.expectEqual(Prepended{}, out);
     try unchanged.expect(destination);
+}
+
+test "a join offset counts the bytes of the row's line" {
+    const shared = try testTerminal(20);
+    defer shared.release();
+    // Grapheme clustering on, as core runs: an empty cell skipped over, a
+    // wide character, a combining mark, a written space and a flag.
+    feed(shared, "\x1b[?2027ha\x1b[2C漢e\u{301} 🇺🇸x");
+    var info: RowsInfo = undefined;
+    const text = try readText(shared, &info);
+    defer testing.allocator.free(text);
+    const line = "a  漢e\u{301} 🇺🇸x";
+    try testing.expectEqualStrings(line, text[0..line.len]);
+
+    const pin = primaryPages(shared).pin(.{ .screen = .{} }).?;
+    const page = pin.node.page();
+    // Each character's first byte, and the cell it starts.
+    for ([_]struct { usize, CellCountInt }{
+        .{ 1, 1 }, .{ 2, 2 }, .{ 3, 3 }, .{ 6, 5 }, .{ 9, 6 }, .{ 10, 7 }, .{ 18, 9 },
+    }) |c| try testing.expectEqual(@as(?CellCountInt, c[1]), joinCell(page, pin.y, c[0]));
+    // Inside the wide character, between a letter and its mark, inside the
+    // flag, at the end of the line and past it.
+    for ([_]usize{ 4, 5, 7, 8, 11, 14, 17, 19, 30 }) |offset| {
+        try testing.expectEqual(null, joinCell(page, pin.y, offset));
+    }
+}
+
+/// Where `marker` starts in a terminal's text, as the host's join places it:
+/// the rows before its row, the bytes of its row's line before it, and the
+/// bytes of the whole text before it.
+const Join = struct { rows: usize, offset: usize, at: usize };
+
+fn joinAt(text: []const u8, marker: []const u8) Join {
+    const at = std.mem.indexOf(u8, text, marker).?;
+    const line = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |i| i + 1 else 0;
+    return .{ .rows = std.mem.count(u8, text[0..at], "\n"), .offset = at - line, .at = at };
+}
+
+/// The text without its line breaks, as the host's join compares it.
+fn unbroken(text: []const u8) ![]u8 {
+    return std.mem.replaceOwned(u8, testing.allocator, text, "\n", "");
+}
+
+/// Joins `source` above `destination` where `marker`, the destination's first
+/// characters, falls in the source's text. Afterwards the destination's text
+/// is the source's up to the join, a line break, and its own text before.
+fn expectJoin(destination: *SharedTerminal, source: *SharedTerminal, marker: []const u8) !Join {
+    var info: RowsInfo = undefined;
+    const before = try readText(destination, &info);
+    defer testing.allocator.free(before);
+    var source_info: RowsInfo = undefined;
+    const want = try readText(source, &source_info);
+    defer testing.allocator.free(want);
+    try testing.expect(std.mem.startsWith(u8, before, marker));
+    const join = joinAt(want, marker);
+
+    var out: Prepended = undefined;
+    try testing.expectEqual(
+        PrependResult.ok,
+        ghostty_terminal_prepend_rows(destination, source, join.rows, join.offset, info.top, &out),
+    );
+    try testing.expectEqual(Prepended{ .rows = join.rows + @intFromBool(join.offset > 0) }, out);
+    primaryPages(destination).assertIntegrity();
+
+    const have = try readText(destination, &info);
+    defer testing.allocator.free(have);
+    const sep: []const u8 = if (join.offset > 0) "\n" else "";
+    const expected = try std.mem.concat(testing.allocator, u8, &.{ want[0..join.at], sep, before });
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, have);
+    // Without line breaks, the destination's text is the source's: nothing
+    // repeated, nothing missing.
+    const want_unbroken = try unbroken(want);
+    defer testing.allocator.free(want_unbroken);
+    const have_unbroken = try unbroken(have);
+    defer testing.allocator.free(have_unbroken);
+    try testing.expectEqualStrings(want_unbroken, have_unbroken);
+    return join;
+}
+
+/// Row `y`'s cells up to `end` as VT, styles included.
+fn vtRow(pages: *PageList, y: u32, end: CellCountInt) ![]u8 {
+    var builder: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer builder.deinit();
+    var formatter: @import("../terminal/formatter.zig").PageListFormatter = .init(pages, .vt);
+    formatter.top_left = pages.pin(.{ .screen = .{ .y = y } }).?;
+    formatter.bottom_right = pages.pin(.{ .screen = .{ .x = end - 1, .y = y } }).?;
+    try formatter.format(&builder.writer);
+    return builder.toOwnedSlice();
+}
+
+test "prepend cuts the row the join falls in" {
+    const destination = try testTerminal(test_cols);
+    defer destination.release();
+    const source = try testTerminal(test_cols);
+    defer source.release();
+    // A line wrapped over three rows of the source, with a styled run and a
+    // wide character just before the join, which falls inside its last row.
+    // The destination's output starts at the join.
+    const tail = "JOIN" ++ "y" ** 300;
+    try feedRows(source, 0, 700);
+    feed(source, "\r\n" ++ "x" ** 450 ++ "\x1b[1;31mred漢\x1b[0m" ++ tail ++ "\r\n");
+    try feedRows(source, 700, 40);
+    feed(destination, tail ++ "\r\n");
+    try feedRows(destination, 700, 40);
+    try testing.expect(pagesFor(primaryPages(source), 700) >= 3);
+
+    const join = try expectJoin(destination, source, "JOIN");
+    try testing.expectEqual(50 + "red漢".len, join.offset);
+
+    // The cut row holds the source row's cells before the join, styles and
+    // wide character included, and breaks there; it continues the row above.
+    const y: u32 = @intCast(join.rows);
+    const pages = primaryPages(destination);
+    const have = try vtRow(pages, y, test_cols);
+    defer testing.allocator.free(have);
+    const want = try vtRow(primaryPages(source), y, 55);
+    defer testing.allocator.free(want);
+    try testing.expect(std.mem.indexOf(u8, want, "\x1b[") != null);
+    try testing.expectEqualStrings(want, have);
+    const cut = pages.pin(.{ .screen = .{ .y = y } }).?.rowAndCell().row;
+    try testing.expect(!cut.wrap and cut.wrap_continuation);
+    try testing.expect(pages.pin(.{ .screen = .{ .y = y - 1 } }).?.rowAndCell().row.wrap);
+}
+
+test "prepends in sequence each land where the text puts them" {
+    // The full output, a later part of it, and the destination's, each
+    // starting inside a line, so both joins fall inside a row.
+    const later = "FIRST" ++ "b" ** 500 ++ "\r\n" ++ "c" ** 300 ++ "\x1b[32m漢\x1b[0m" ++ "JOIN" ++ "d" ** 100 ++ "\r\n";
+    const full = try testTerminal(test_cols);
+    defer full.release();
+    try feedRows(full, 0, 700);
+    feed(full, "\r\n" ++ "a" ** 250 ++ later);
+    try feedRows(full, 700, 40);
+    const part = try testTerminal(test_cols);
+    defer part.release();
+    feed(part, later);
+    try feedRows(part, 700, 40);
+    const destination = try testTerminal(test_cols);
+    defer destination.release();
+    feed(destination, "JOIN" ++ "d" ** 100 ++ "\r\n");
+    try feedRows(destination, 700, 40);
+
+    const first = try expectJoin(destination, part, "JOIN");
+    try testing.expectEqual(100 + "漢".len, first.offset);
+    const second = try expectJoin(destination, full, "FIRST");
+    try testing.expectEqual(50, second.offset);
 }
 
 fn expectStructLayout(comptime Zig: type, comptime C: type) !void {

@@ -1754,17 +1754,26 @@ typedef enum {
 } ghostty_terminal_prepend_result_e;
 
 typedef struct {
-  // Rows added above the destination's oldest row: the newest of those asked
-  // for.
+  // Rows added above the destination's oldest row, the newest of those asked
+  // for, counting a row cut at the join.
   size_t rows;
   // Whether the destination's history limit stopped the copy before all the
   // rows asked for were added.
   bool limited;
 } ghostty_terminal_prepend_s;
 
-// Copies the oldest `rows` rows of the source's primary screen, whole and with
-// their styles, above the oldest row of the destination's primary screen,
-// holding both terminals' locks, the source's first. Existing rows keep their
+// Copies the source's rows above a join into the destination, above the
+// oldest row of its primary screen: the oldest `rows` rows of the source's
+// primary screen, whole and with their styles, then, when offset is not zero,
+// row `rows` up to the join, with its styles, as the last row added, ending in
+// a hard break. offset counts the bytes of that row's line, in the source's
+// ghostty_terminal_read_rows text, that come before the join; the fork finds
+// the cell where they end, so the host needs no character widths. They must
+// end where a character starts, not inside one or inside a grapheme, and
+// before the line's last character: a join at the end of a line is the start
+// of the next row, offset 0.
+//
+// Holds both terminals' locks, the source's first. Existing rows keep their
 // identity: the viewport, the selection and other positions stay on their
 // rows, now further from the top, including a viewport at the top. Refuses
 // unless both terminals show their primary screen, have the same column count,
@@ -1772,13 +1781,15 @@ typedef struct {
 // ghostty_terminal_read_rows gave it. The rows are joined a source page at a
 // time, newest first; a page past the destination's history limit ends the
 // copy with OK and limited set. out counts the rows added for every result,
-// OUT_OF_MEMORY included. More rows than the source has, a NULL argument or
-// one terminal passed twice is INVALID_INPUT. The host then calls
+// OUT_OF_MEMORY included. More rows than the source has, an offset that does
+// not end where a character starts, a NULL argument or one terminal passed
+// twice is INVALID_INPUT. The host then calls
 // ghostty_terminal_surface_terminal_changed for a surface on the destination.
 GHOSTTY_API ghostty_terminal_prepend_result_e ghostty_terminal_prepend_rows(
     ghostty_terminal_t destination,
     ghostty_terminal_t source,
     size_t rows,
+    size_t offset,
     uint64_t expected_top,
     ghostty_terminal_prepend_s* out);
 
