@@ -694,15 +694,36 @@ fn joinAt(text: []const u8, marker: []const u8) Join {
     return .{ .rows = std.mem.count(u8, text[0..at], "\n"), .offset = at - line, .at = at };
 }
 
-/// The text without its line breaks, as the host's join compares it.
-fn unbroken(text: []const u8) ![]u8 {
-    return std.mem.replaceOwned(u8, testing.allocator, text, "\n", "");
+/// The text without the bytes in `drop`.
+fn without(text: []const u8, comptime drop: []const u8) ![]u8 {
+    var kept: std.ArrayList(u8) = .empty;
+    errdefer kept.deinit(testing.allocator);
+    for (text) |c| {
+        if (std.mem.indexOfScalar(u8, drop, c) == null) try kept.append(testing.allocator, c);
+    }
+    return kept.toOwnedSlice(testing.allocator);
+}
+
+fn expectSameWithout(want: []const u8, have: []const u8, comptime drop: []const u8) !void {
+    const want_kept = try without(want, drop);
+    defer testing.allocator.free(want_kept);
+    const have_kept = try without(have, drop);
+    defer testing.allocator.free(have_kept);
+    try testing.expectEqualStrings(want_kept, have_kept);
 }
 
 /// Joins `source` above `destination` where `marker`, the destination's first
-/// characters, falls in the source's text. Afterwards the destination's text
-/// is the source's up to the join, a line break, and its own text before.
-fn expectJoin(destination: *SharedTerminal, source: *SharedTerminal, marker: []const u8) !Join {
+/// characters, falls in the source's text. Without spaces and line breaks, as
+/// the host compares them, the destination's text is then the source's. With
+/// `exact`, it is the source's up to the join, a line break, and its own text
+/// before, and the same as the source's without line breaks: there is no empty
+/// cell at the end of the cut row, which a line leaves out.
+fn expectJoin(
+    destination: *SharedTerminal,
+    source: *SharedTerminal,
+    marker: []const u8,
+    exact: bool,
+) !Join {
     var info: RowsInfo = undefined;
     const before = try readText(destination, &info);
     defer testing.allocator.free(before);
@@ -722,17 +743,14 @@ fn expectJoin(destination: *SharedTerminal, source: *SharedTerminal, marker: []c
 
     const have = try readText(destination, &info);
     defer testing.allocator.free(have);
-    const sep: []const u8 = if (join.offset > 0) "\n" else "";
-    const expected = try std.mem.concat(testing.allocator, u8, &.{ want[0..join.at], sep, before });
-    defer testing.allocator.free(expected);
-    try testing.expectEqualStrings(expected, have);
-    // Without line breaks, the destination's text is the source's: nothing
-    // repeated, nothing missing.
-    const want_unbroken = try unbroken(want);
-    defer testing.allocator.free(want_unbroken);
-    const have_unbroken = try unbroken(have);
-    defer testing.allocator.free(have_unbroken);
-    try testing.expectEqualStrings(want_unbroken, have_unbroken);
+    try expectSameWithout(want, have, " \n");
+    if (exact) {
+        const sep: []const u8 = if (join.offset > 0) "\n" else "";
+        const expected = try std.mem.concat(testing.allocator, u8, &.{ want[0..join.at], sep, before });
+        defer testing.allocator.free(expected);
+        try testing.expectEqualStrings(expected, have);
+        try expectSameWithout(want, have, "\n");
+    }
     return join;
 }
 
@@ -763,7 +781,7 @@ test "prepend cuts the row the join falls in" {
     try feedRows(destination, 700, 40);
     try testing.expect(pagesFor(primaryPages(source), 700) >= 3);
 
-    const join = try expectJoin(destination, source, "JOIN");
+    const join = try expectJoin(destination, source, "JOIN", true);
     try testing.expectEqual(50 + "red漢".len, join.offset);
 
     // The cut row holds the source row's cells before the join, styles and
@@ -799,10 +817,55 @@ test "prepends in sequence each land where the text puts them" {
     feed(destination, "JOIN" ++ "d" ** 100 ++ "\r\n");
     try feedRows(destination, 700, 40);
 
-    const first = try expectJoin(destination, part, "JOIN");
+    const first = try expectJoin(destination, part, "JOIN", true);
     try testing.expectEqual(100 + "漢".len, first.offset);
-    const second = try expectJoin(destination, full, "FIRST");
+    const second = try expectJoin(destination, full, "FIRST", true);
     try testing.expectEqual(50, second.offset);
+}
+
+test "prepend cuts a row after cells never written, and a row alone" {
+    // A prompt's shape: a gap of empty cells just before the join. The cut row
+    // keeps them, but its line leaves them out, since no text follows.
+    {
+        const destination = try testTerminal(test_cols);
+        defer destination.release();
+        const source = try testTerminal(test_cols);
+        defer source.release();
+        const tail = "JOIN" ++ "y" ** 300 ++ "\r\n";
+        feed(source, "x" ** 250 ++ "\x1b[1;31m漢\x1b[0m\x1b[3C" ++ tail);
+        try feedRows(source, 700, 40);
+        feed(destination, tail);
+        try feedRows(destination, 700, 40);
+
+        const join = try expectJoin(destination, source, "JOIN", false);
+        try testing.expectEqual(Join{ .rows = 1, .offset = 50 + "漢".len + 3, .at = join.at }, join);
+        const have = try vtRow(primaryPages(destination), 1, test_cols);
+        defer testing.allocator.free(have);
+        const want = try vtRow(primaryPages(source), 1, 55);
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, have);
+        const pin = primaryPages(destination).pin(.{ .screen = .{ .y = 1 } }).?;
+        const cut = pin.rowAndCell().row;
+        try testing.expect(!cut.wrap and cut.wrap_continuation);
+        const cells = pin.node.page().getCells(cut);
+        for (cells[52..55]) |cell| try testing.expect(cell.isEmpty());
+        try testing.expect(cells[50].wide == .wide and cells[55].isEmpty());
+    }
+
+    // The join inside the source's first row: the cut row is all that is
+    // added, alone on its page.
+    {
+        const destination = try testTerminal(test_cols);
+        defer destination.release();
+        const source = try testTerminal(test_cols);
+        defer source.release();
+        feed(source, "abc" ++ "JOIN" ++ "z" ** 50 ++ "\r\n");
+        try feedRows(source, 700, 40);
+        feed(destination, "JOIN" ++ "z" ** 50 ++ "\r\n");
+        try feedRows(destination, 700, 40);
+        const join = try expectJoin(destination, source, "JOIN", true);
+        try testing.expectEqual(Join{ .rows = 0, .offset = 3, .at = 3 }, join);
+    }
 }
 
 fn expectStructLayout(comptime Zig: type, comptime C: type) !void {

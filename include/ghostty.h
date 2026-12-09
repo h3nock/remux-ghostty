@@ -1733,13 +1733,15 @@ typedef struct {
   uint64_t top;
 } ghostty_terminal_rows_info_s;
 
-// Copies every row of the terminal's primary screen as plain text, whichever
-// screen is active, under the terminal's lock, and fills info as of the copy.
-// Line i of the text is row i: rows are separated by '\n', with none after
-// the last, and blank rows are empty lines, at the end too. Soft-wrapped rows
-// stay separate lines, written spaces are kept and empty cells at the end of a
-// row are left out. Release the text with ghostty_string_free. Returns a NULL
-// ptr, with info zeroed, for a NULL argument or when memory runs out.
+// Copies every row of the terminal's primary screen as plain UTF-8 text,
+// whichever screen is active, under the terminal's lock, and fills info as of
+// the copy. Line i of the text is row i: rows are separated by '\n', with none
+// after the last, and blank rows are empty lines, at the end too. Soft-wrapped
+// rows stay separate lines. A character appears once, however many cells it
+// takes; a written space is kept; an empty cell reads as one space when text
+// follows it on its row and is left out at the end of a row. Release the text
+// with ghostty_string_free. Returns a NULL ptr, with info zeroed, for a NULL
+// argument or when memory runs out.
 GHOSTTY_API ghostty_string_s
 ghostty_terminal_read_rows(ghostty_terminal_t, ghostty_terminal_rows_info_s*);
 
@@ -1769,9 +1771,9 @@ typedef struct {
 // a hard break. offset counts the bytes of that row's line, in the source's
 // ghostty_terminal_read_rows text, that come before the join; the fork finds
 // the cell where they end, so the host needs no character widths. They must
-// end where a character starts, not inside one or inside a grapheme, and
-// before the line's last character: a join at the end of a line is the start
-// of the next row, offset 0.
+// end where a character or an empty cell starts, not inside a character or a
+// grapheme, and before the end of the line's text: a join at the end of a line
+// is the start of the next row, offset 0.
 //
 // Holds both terminals' locks, the source's first. Existing rows keep their
 // identity: the viewport, the selection and other positions stay on their
