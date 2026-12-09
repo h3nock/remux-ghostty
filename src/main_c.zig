@@ -51,6 +51,9 @@ comptime {
     // Generic terminal producer and shared terminal lifetime API.
     _ = @import("remux/TerminalProducerC.zig");
 
+    // A terminal's rows read as text, and older rows added above them.
+    _ = @import("remux/TerminalRowsC.zig");
+
     // Renderer-only surface over an externally owned terminal.
     _ = @import("remux/TerminalSurfaceC.zig").CAPI;
 

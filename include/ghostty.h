@@ -1718,6 +1718,70 @@ ghostty_terminal_producer_resize_and_feed(
 GHOSTTY_API void ghostty_terminal_producer_free(ghostty_terminal_producer_t);
 GHOSTTY_API void ghostty_terminal_release(ghostty_terminal_t);
 
+// Rows of a terminal's primary screen: read as text, and copied from a second
+// terminal holding more of the same history above the oldest of them.
+
+typedef struct {
+  // Rows of the primary screen, history and screen together.
+  size_t total_rows;
+  // Rows of the screen, the last of those.
+  uint16_t screen_rows;
+  uint16_t columns;
+  // Identifies the oldest row where it stands. It changes when that row goes
+  // or moves: pruned at the history limit, cleared, reflowed to another width
+  // or reset.
+  uint64_t top;
+} ghostty_terminal_rows_info_s;
+
+// Copies every row of the terminal's primary screen as plain text, whichever
+// screen is active, under the terminal's lock, and fills info as of the copy.
+// Line i of the text is row i: rows are separated by '\n', with none after
+// the last, and blank rows are empty lines, at the end too. Soft-wrapped rows
+// stay separate lines, written spaces are kept and empty cells at the end of a
+// row are left out. Release the text with ghostty_string_free. Returns a NULL
+// ptr, with info zeroed, for a NULL argument or when memory runs out.
+GHOSTTY_API ghostty_string_s
+ghostty_terminal_read_rows(ghostty_terminal_t, ghostty_terminal_rows_info_s*);
+
+typedef enum {
+  GHOSTTY_TERMINAL_PREPEND_RESULT_OK,
+  // Nothing changed: a terminal shows its alternate screen, the two have
+  // different column counts, or the destination's top is no longer
+  // expected_top.
+  GHOSTTY_TERMINAL_PREPEND_RESULT_REFUSED,
+  GHOSTTY_TERMINAL_PREPEND_RESULT_INVALID_INPUT,
+  GHOSTTY_TERMINAL_PREPEND_RESULT_OUT_OF_MEMORY,
+} ghostty_terminal_prepend_result_e;
+
+typedef struct {
+  // Rows added above the destination's oldest row: the newest of those asked
+  // for.
+  size_t rows;
+  // Whether the destination's history limit stopped the copy before all the
+  // rows asked for were added.
+  bool limited;
+} ghostty_terminal_prepend_s;
+
+// Copies the oldest `rows` rows of the source's primary screen, whole and with
+// their styles, above the oldest row of the destination's primary screen,
+// holding both terminals' locks, the source's first. Existing rows keep their
+// identity: the viewport, the selection and other positions stay on their
+// rows, now further from the top, including a viewport at the top. Refuses
+// unless both terminals show their primary screen, have the same column count,
+// and the destination's top is still expected_top, as
+// ghostty_terminal_read_rows gave it. The rows are joined a source page at a
+// time, newest first; a page past the destination's history limit ends the
+// copy with OK and limited set. out counts the rows added for every result,
+// OUT_OF_MEMORY included. More rows than the source has, a NULL argument or
+// one terminal passed twice is INVALID_INPUT. The host then calls
+// ghostty_terminal_surface_terminal_changed for a surface on the destination.
+GHOSTTY_API ghostty_terminal_prepend_result_e ghostty_terminal_prepend_rows(
+    ghostty_terminal_t destination,
+    ghostty_terminal_t source,
+    size_t rows,
+    uint64_t expected_top,
+    ghostty_terminal_prepend_s* out);
+
 // Sans-I/O tmux control-mode client. The host owns the transport and must
 // serialize all calls for one client. Action payloads, exit details, command
 // response bodies, input failure bodies, session names, and topology views are
