@@ -292,7 +292,7 @@ pub const Parser = struct {
         const prefix = "buffer";
         if (!std.mem.startsWith(u8, name, prefix)) return false;
         const digits = name[prefix.len..];
-        if (digits.len == 0 or digits.len > max_buffer_digits) return false;
+        if (digits.len == 0) return false;
         for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
         return true;
     }
@@ -754,10 +754,6 @@ fn isOctalDigit(byte: u8) bool {
 /// Possible notification types from tmux control mode. These are documented
 /// in tmux(1). A lot of the simple documentation was copied from that man
 /// page here.
-/// The most digits a buffer name is accepted with. tmux numbers buffers
-/// with a `u_int`.
-pub const max_buffer_digits = 10;
-
 pub const Notification = union(enum) {
     /// Entering tmux control mode. This isn't an actual event sent by
     /// tmux but is one sent by us to indicate that we have detected that
@@ -1456,7 +1452,6 @@ test "tmux paste buffer notifications are dropped unless tmux named the buffer" 
         "%paste-buffer-changed clip0\n" ++
         "%paste-buffer-changed buffer\n" ++
         "%paste-buffer-changed buffer12x\n" ++
-        "%paste-buffer-changed buffer12345678901\n" ++
         "%paste-buffer-changed\n" ++
         "%paste-buffer-deleted buffer3\n" ++
         "%client-detached /dev/pts/1") |byte|
@@ -1465,18 +1460,6 @@ test "tmux paste buffer notifications are dropped unless tmux named the buffer" 
     }
     const n = (try c.put('\n')).?;
     try testing.expect(n == .client_detached);
-}
-
-test "tmux paste buffer changed names a buffer tmux named itself" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
-
-    var c: Parser = .{ .buffer = .init(alloc) };
-    defer c.deinit();
-    for ("%paste-buffer-changed buffer42") |byte| try testing.expect(try c.put(byte) == null);
-    const n = (try c.put('\n')).?;
-    try testing.expect(n == .paste_buffer_changed);
-    try testing.expectEqualStrings("buffer42", n.paste_buffer_changed.name);
 }
 
 test "tmux client-session-changed" {

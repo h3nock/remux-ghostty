@@ -1188,7 +1188,7 @@ fn windowSizeRun(live: *Live, version: []const u8) !bool {
         asked catch |err| switch (err) {
             error.Unsupported => {
                 // Only a tmux older than 3.3 may refuse it.
-                if (atLeastTmux33(version)) return err;
+                if (atLeastTmux3(version, 3)) return err;
                 try live.print("tmux has no window size before 3.3", .{});
                 return true;
             },
@@ -1232,11 +1232,11 @@ fn windowSizeRun(live: *Live, version: []const u8) !bool {
 }
 
 /// Whether `tmux -V` output such as "tmux 3.5a" names 3.3 or later.
-fn atLeastTmux33(version: []const u8) bool {
+fn atLeastTmux3(version: []const u8, least_minor: usize) bool {
     var numbers = std.mem.tokenizeAny(u8, version, " -.abcdefghijklmnopqrstuvwxyz");
     const major = std.fmt.parseInt(usize, numbers.next() orelse return false, 10) catch return false;
     const minor = std.fmt.parseInt(usize, numbers.next() orelse return false, 10) catch return false;
-    return major > 3 or (major == 3 and minor >= 3);
+    return major > 3 or (major == 3 and minor >= least_minor);
 }
 
 test "tmux client window sizes change only their window and keep a real tmux's panes" {
@@ -1792,13 +1792,6 @@ test "tmux client panes have a real tmux's sizes under pane status lines and scr
 
 /// Whether `tmux -V` output such as "tmux 3.5a" names 3.4 or later, the
 /// versions that say when a buffer is set.
-fn atLeastTmux34(version: []const u8) bool {
-    var numbers = std.mem.tokenizeAny(u8, version, " -.abcdefghijklmnopqrstuvwxyz");
-    const major = std.fmt.parseInt(usize, numbers.next() orelse return false, 10) catch return false;
-    const minor = std.fmt.parseInt(usize, numbers.next() orelse return false, 10) catch return false;
-    return major > 3 or (major == 3 and minor >= 4);
-}
-
 fn copyRun(live: *Live, version: []const u8) !void {
     var socket_buffer: [64]u8 = undefined;
     live.socket = try std.fmt.bufPrint(&socket_buffer, "remux-copy-live-{d}", .{std.c.getpid()});
@@ -1816,7 +1809,7 @@ fn copyRun(live: *Live, version: []const u8) !void {
     // What somebody copies: lines, a blank one, indentation, text outside ASCII and a line that
     // starts like one of tmux's own.
     const text = "first line\n\n    four spaces\n\tsecond \"line\" \\ $x ~\n% not a notice\nh\u{e9}llo \u{2192} \u{2502} \u{1f642}";
-    const says = atLeastTmux34(version);
+    const says = atLeastTmux3(version, 4);
     const expected: []const []const u8 = if (says) &.{ text, "COPYLINE" } else &.{};
 
     // A buffer tmux names itself, as a pipe into `load-buffer` makes.

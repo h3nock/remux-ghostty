@@ -1718,11 +1718,9 @@ pub const Viewer = struct {
             // For us, we'll get `exit` or `session_changed`, respectively.
             .client_detached,
             .client_session_changed,
+            // ControlClient reads the buffer before the viewer is asked.
+            .paste_buffer_changed,
             => {},
-
-            // ControlClient reads the buffer. Nothing of a session's
-            // state depends on it.
-            .paste_buffer_changed => {},
         }
 
         if (self.state == .command_queue) {

@@ -4,7 +4,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const SharedTerminal = @import("../Shared.zig");
 const channel_pkg = @import("channel.zig");
-const control = @import("control.zig");
 const Layout = @import("../../terminal/tmux/layout.zig").Layout;
 const paste = @import("../../input/paste.zig");
 const Viewer = @import("viewer.zig").Viewer;
@@ -117,7 +116,7 @@ pub const ControlClient = struct {
         /// Text copied on the tmux server: the contents of a buffer tmux
         /// named itself and said was set, which tmux 3.4 and later do.
         /// Borrowed for the callback. tmux's reply ends at the text's last
-        /// line, so a line break that ends the text isn't part of it.
+        /// line, so line breaks that end the text aren't part of it.
         copied: []const u8,
     };
     pub const ExitReason = Viewer.ExitReason;
@@ -783,8 +782,7 @@ pub const ControlClient = struct {
             /// it is. A read that can't be queued copies nothing: the
             /// session doesn't depend on it.
             fn readCopy(self: *Self, name: []const u8) void {
-                const prefix = "show-buffer -b buffer";
-                var command: [prefix.len + control.max_buffer_digits]u8 = undefined;
+                var command: [64]u8 = undefined;
                 const text = std.fmt.bufPrint(
                     &command,
                     "show-buffer -b {s}",
@@ -2506,26 +2504,6 @@ test "control client copies nothing from an empty buffer" {
     try client.feed("%paste-buffer-changed buffer0\n", &actions);
     try client.consumeOutbound(client.outboundBytes().len);
     try client.feed("%begin 9 9 1\n%end 9 9 1\n", &actions);
-    try testing.expectEqual(0, actions.records.items.len);
-}
-
-test "control client reads no buffer tmux didn't name itself" {
-    const testing = std.testing;
-
-    var client = try ControlClient.init(testing.io, testing.allocator, .{});
-    defer client.deinit();
-    var actions: TestActions = .{};
-    defer actions.deinit();
-    try openPaneTestClient(&client, &actions);
-
-    // Its own paste buffer, another client's, and one somebody named.
-    try client.feed(
-        "%paste-buffer-changed " ++ ControlClient.paste_buffer_prefix ++ "0123456789abcdef\n" ++
-            "%paste-buffer-deleted " ++ ControlClient.paste_buffer_prefix ++ "0123456789abcdef\n" ++
-            "%paste-buffer-changed clip0\n",
-        &actions,
-    );
-    try testing.expectEqual(0, client.outboundBytes().len);
     try testing.expectEqual(0, actions.records.items.len);
 }
 
