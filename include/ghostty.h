@@ -1322,6 +1322,10 @@ typedef enum {
   GHOSTTY_TMUX_ACTION_PANE_CHANGED,
   GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE,
   GHOSTTY_TMUX_ACTION_INPUT_FAILED,
+  // Text copied on the tmux server: the contents of a buffer tmux named
+  // itself and said was set (tmux 3.4 and later). The bytes are borrowed for
+  // the callback and are not checked to be UTF-8.
+  GHOSTTY_TMUX_ACTION_COPIED,
 } ghostty_tmux_action_tag_e;
 
 typedef enum {
@@ -1432,6 +1436,7 @@ typedef union {
   ghostty_tmux_pane_change_s pane_change;
   ghostty_tmux_command_completion_s command;
   ghostty_tmux_bytes_s input_failure;
+  ghostty_tmux_bytes_s copied;
 } ghostty_tmux_action_u;
 
 typedef struct {
