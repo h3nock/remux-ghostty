@@ -112,6 +112,14 @@ pub const ControlClient = struct {
         pane_changed: Viewer.PaneChange,
         command_complete: CommandCompletion,
         input_failed: []const u8,
+
+        /// Text copied in the session, borrowed for the callback. Either
+        /// the contents of a buffer tmux named itself and said was set,
+        /// which tmux 3.4 and later do: tmux's reply ends at the text's last
+        /// line, so line breaks that end the text aren't part of it. Or the
+        /// text a program in the current window wrote to the clipboard (OSC
+        /// 52 and the like, `Viewer.takeCopy`), as the program sent it.
+        copied: []const u8,
     };
     pub const ExitReason = Viewer.ExitReason;
     pub const CommandCompletion = struct {
@@ -691,9 +699,10 @@ pub const ControlClient = struct {
             ) Error!void {
                 switch (event) {
                     .handshake_ok => try self.handleViewer(.handshake_ok),
-                    .notification => |notification| try self.handleViewer(.{
-                        .tmux = notification,
-                    }),
+                    .notification => |notification| switch (notification) {
+                        .paste_buffer_changed => |buffer| self.readCopy(buffer.name),
+                        else => try self.handleViewer(.{ .tmux = notification }),
+                    },
                     .command_ok => |command| try self.handleCommandCompletion(
                         command.token,
                         command.source,
@@ -759,7 +768,29 @@ pub const ControlClient = struct {
                         .skipped_after_error => unreachable,
                     },
                     .best_effort => {},
+                    .copy => switch (host_result) {
+                        .success => |text| if (text.len > 0) self.emitHost(.{
+                            .copied = text,
+                        }),
+                        // The buffer was gone before tmux ran the read, or
+                        // holds more than a reply may.
+                        .error_block, .skipped_after_error => {},
+                    },
                 }
+            }
+
+            /// Asks tmux for the buffer it said was set. Only tmux 3.4 and
+            /// later say so, and they answer `show-buffer` with the text as
+            /// it is. A read that can't be queued copies nothing: the
+            /// session doesn't depend on it.
+            fn readCopy(self: *Self, name: []const u8) void {
+                var command: [64]u8 = undefined;
+                const text = std.fmt.bufPrint(
+                    &command,
+                    "show-buffer -b {s}",
+                    .{name},
+                ) catch return;
+                _ = self.client.channel.enqueueCommandFrom(.copy, text) catch {};
             }
 
             fn handleViewer(
@@ -787,6 +818,13 @@ pub const ControlClient = struct {
                 // a layout change.
                 if (viewer.takePaneRectChanges() and self.client.state != .closed) {
                     self.emitHost(.{ .windows = viewer.windows.items });
+                }
+
+                // A program in the current window copied, in the output
+                // just fed or in output replayed after a recapture.
+                if (viewer.takeCopy()) |text| {
+                    defer viewer.alloc.free(text);
+                    if (self.client.state != .closed) self.emitHost(.{ .copied = text });
                 }
             }
 
@@ -833,6 +871,8 @@ const TestActions = struct {
     exit_detail_len: usize = 0,
     input_failure_body: [128]u8 = undefined,
     input_failure_len: usize = 0,
+    copied_text: [128]u8 = undefined,
+    copied_len: usize = 0,
 
     const Recorded = union(enum) {
         exit,
@@ -845,6 +885,7 @@ const TestActions = struct {
             cause: channel_pkg.CommandToken,
         },
         input_failed,
+        copied,
     };
 
     fn deinit(self: *TestActions) void {
@@ -886,6 +927,12 @@ const TestActions = struct {
                 @memcpy(self.input_failure_body[0..body.len], body);
                 self.input_failure_len = body.len;
                 break :input_failed .input_failed;
+            },
+            .copied => |text| copied: {
+                if (text.len > self.copied_text.len) @panic("copied text too long");
+                @memcpy(self.copied_text[0..text.len], text);
+                self.copied_len = text.len;
+                break :copied .copied;
             },
         };
         self.records.append(std.testing.allocator, recorded) catch @panic("OOM");
@@ -2409,6 +2456,66 @@ test "control client correlates tracked pane input completion" {
     try testing.expectEqual(token, actions.records.items[0].command_success);
 }
 
+test "control client reads a buffer tmux says was set and reports its text" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openPaneTestClient(&client, &actions);
+
+    try client.feed("%paste-buffer-changed buffer3\n", &actions);
+    try testing.expectEqualStrings("show-buffer -b buffer3\n", client.outboundBytes());
+    try testing.expectEqual(0, actions.records.items.len);
+    try client.consumeOutbound(client.outboundBytes().len);
+
+    try client.feed("%begin 9 9 1\nfirst line\n\tsecond \"line\"\n%end 9 9 1\n", &actions);
+    try testing.expectEqual(1, actions.records.items.len);
+    try testing.expect(actions.records.items[0] == .copied);
+    try testing.expectEqualStrings(
+        "first line\n\tsecond \"line\"",
+        actions.copied_text[0..actions.copied_len],
+    );
+}
+
+test "control client copies nothing from a buffer tmux no longer has" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openPaneTestClient(&client, &actions);
+
+    try client.feed("%paste-buffer-changed buffer3\n", &actions);
+    try client.consumeOutbound(client.outboundBytes().len);
+    try client.feed("%begin 9 9 1\nno buffer buffer3\n%error 9 9 1\n", &actions);
+    try testing.expectEqual(0, actions.records.items.len);
+
+    // The session goes on: the next command is the host's own.
+    const token = try client.enqueueCommand("display-message -p ok");
+    try client.consumeOutbound(client.outboundBytes().len);
+    try client.feed("%begin 10 10 1\nok\n%end 10 10 1\n", &actions);
+    try testing.expectEqual(1, actions.records.items.len);
+    try testing.expectEqual(token, actions.records.items[0].command_success);
+}
+
+test "control client copies nothing from an empty buffer" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openPaneTestClient(&client, &actions);
+
+    try client.feed("%paste-buffer-changed buffer0\n", &actions);
+    try client.consumeOutbound(client.outboundBytes().len);
+    try client.feed("%begin 9 9 1\n%end 9 9 1\n", &actions);
+    try testing.expectEqual(0, actions.records.items.len);
+}
+
 /// The command lines of one paste into pane 0, the only pane of its window,
 /// given its text as tmux reads it inside double quotes.
 fn expectPasteOutbound(
@@ -2433,6 +2540,71 @@ fn expectPasteOutbound(
         ),
         client.outboundBytes(),
     );
+}
+
+/// Feeds one line of pane output and returns how many copies the host was
+/// told of, the last one's text in `actions.copied_text`.
+fn feedForCopies(client: *ControlClient, actions: *TestActions, comptime line: []const u8) !usize {
+    actions.records.clearRetainingCapacity();
+    try client.feed("%output " ++ line ++ "\n", actions);
+    var copies: usize = 0;
+    for (actions.records.items) |record| {
+        if (record == .copied) copies += 1;
+    }
+    return copies;
+}
+
+test "control client reports the text a program in the current window copies, and nothing else" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openWindowsTestClient(&client, &actions, "3.5a");
+
+    // OSC 52 as a program sends it to its terminal, and as a program that
+    // knows it runs in tmux wraps it for the terminal outside, ended by BEL
+    // and by ST. tmux leaves all three in the pane's output.
+    try testing.expectEqual(1, try feedForCopies(&client, &actions, "%1 a\\033]52;c;cGxhaW4=\\007b"));
+    try testing.expectEqualStrings("plain", actions.copied_text[0..actions.copied_len]);
+    try testing.expectEqual(1, try feedForCopies(
+        &client,
+        &actions,
+        "%1 \\033Ptmux;\\033\\033]52;c;Y2Fmw6kKdHdv\\007\\033\\134",
+    ));
+    try testing.expectEqualStrings("caf\xc3\xa9\ntwo", actions.copied_text[0..actions.copied_len]);
+    try testing.expectEqual(1, try feedForCopies(
+        &client,
+        &actions,
+        "%0 \\033Ptmux;\\033\\033]52;c;c3Q=\\033\\033\\134\\033\\134",
+    ));
+    try testing.expectEqualStrings("st", actions.copied_text[0..actions.copied_len]);
+
+    // A sequence tmux cut between two lines of output is one copy, told
+    // when it ends.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;c;cGxh"));
+    try testing.expectEqual(1, try feedForCopies(&client, &actions, "%1 aW4=\\007"));
+    try testing.expectEqualStrings("plain", actions.copied_text[0..actions.copied_len]);
+
+    // Two copies in one line of output: the clipboard holds the last.
+    try testing.expectEqual(1, try feedForCopies(
+        &client,
+        &actions,
+        "%1 \\033]52;c;cGxhaW4=\\007\\033]52;c;c3Q=\\007",
+    ));
+    try testing.expectEqualStrings("st", actions.copied_text[0..actions.copied_len]);
+
+    // Pane 3 is in the window the session isn't on.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%3 \\033]52;c;cGxhaW4=\\007"));
+    // It is dropped, not kept for the next output of the current window.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 text"));
+
+    // A clear, a write to the primary selection and a read.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;c;\\007"));
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;p;cGxhaW4=\\007"));
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;c;?\\007"));
+    try testing.expectEqualStrings("", client.outboundBytes());
 }
 
 /// A client of tmux `version` with panes 0, 1 and 2 in one window and pane 3

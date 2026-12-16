@@ -22,6 +22,10 @@ pub const CommandSource = enum {
     /// A step of a paste whose outcome nothing acts on: a failure that
     /// matters fails the paste's own command.
     best_effort,
+
+    /// The read of a buffer tmux said was set. Its reply is the copied
+    /// text. A read that fails copies nothing.
+    copy,
 };
 
 pub const CommandFailure = union(enum) {

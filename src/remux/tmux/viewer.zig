@@ -13,6 +13,7 @@ const Style = @import("../../terminal/style.zig").Style;
 const SharedTerminal = @import("../Shared.zig");
 const Terminal = @import("../../terminal/Terminal.zig");
 const TerminalStream = @import("../../terminal/stream_terminal.zig").Stream;
+const clipboard = @import("../../terminal/clipboard.zig");
 const mouse = @import("../../terminal/mouse.zig");
 const RGB = @import("../../terminal/color.zig").RGB;
 const Layout = @import("../../terminal/tmux/layout.zig").Layout;
@@ -653,6 +654,10 @@ pub const Viewer = struct {
         /// See `PaneChange.render_hold_generation`.
         render_hold_generation: u64 = 0,
 
+        /// The text the program last copied, until `Viewer.takeCopy` takes
+        /// it. The pane's allocator owns it.
+        copied: ?[]u8 = null,
+
         /// Times tmux refused one of this pane's own first-hydration
         /// captures. A pane it refuses has closed and isn't listed again, so
         /// one it lists after refusing it twice is a real failure. A capture
@@ -743,7 +748,36 @@ pub const Viewer = struct {
             var stream = terminal.vtStream();
             stream.handler.effects.render_hold = &renderHold;
             stream.handler.effects.screen_switched = &screenSwitched;
+            stream.handler.effects.clipboard_write = &clipboardWrite;
+            stream.handler.kitty_clipboard_write_max_bytes = max_copy_bytes;
             return stream;
+        }
+
+        /// The most text one copy may hold, as a reply that reads a buffer
+        /// tmux set may.
+        const max_copy_bytes = 1024 * 1024;
+
+        /// The program wrote a clipboard: OSC 52, or another sequence the
+        /// terminal takes as a clipboard write. tmux doesn't pass that on to
+        /// a control client: at its defaults it drops the write
+        /// (`set-clipboard external`) and what a program wraps for the
+        /// terminal outside tmux (`allow-passthrough off`). The pane's output
+        /// carries the sequence all the same, wrapped or not, and the mirror
+        /// is the terminal the person copies from, so it keeps the text for
+        /// the host. Only text for the standard clipboard is a copy: a clear
+        /// and a write to a selection are not.
+        fn clipboardWrite(handler: *TerminalStream.Handler, write: clipboard.Write) void {
+            const stream: *TerminalStream = @fieldParentPtr("handler", handler);
+            const pane: *Pane = @fieldParentPtr("stream", stream);
+            if (write.location != .standard or write.contents.len != 1) return write.reply(.unsupported);
+            const content = write.contents[0];
+            if (!clipboard.isTextMime(content.mime) or
+                content.data.len == 0 or
+                content.data.len > max_copy_bytes) return write.reply(.unsupported);
+            const text = pane.alloc.dupe(u8, content.data) catch return write.reply(.unsupported);
+            if (pane.copied) |old| pane.alloc.free(old);
+            pane.copied = text;
+            write.reply(.{ .success = .{} });
         }
 
         /// The mirror switched screens. tmux shows a scrollbar beside the
@@ -924,6 +958,7 @@ pub const Viewer = struct {
             if (self.current_path.len > 0) alloc.free(self.current_path);
             self.replay.deinit(alloc);
             self.snapshot.deinit(alloc);
+            if (self.copied) |text| alloc.free(text);
             self.stream.deinit();
             self.terminal_owner.release();
             alloc.destroy(self);
@@ -1718,6 +1753,8 @@ pub const Viewer = struct {
             // For us, we'll get `exit` or `session_changed`, respectively.
             .client_detached,
             .client_session_changed,
+            // ControlClient reads the buffer before the viewer is asked.
+            .paste_buffer_changed,
             => {},
         }
 
@@ -2129,6 +2166,25 @@ pub const Viewer = struct {
     pub fn markRectsReported(self: *Viewer) void {
         for (self.panes.values()) |pane| pane.reported = pane.rect();
         self.rects_changed = false;
+    }
+
+    /// The text a program copied since the last call, for the caller to free
+    /// with the viewer's allocator. Only a pane of the session's current
+    /// window copies, the window the person is on: a copy made in another
+    /// window is dropped.
+    pub fn takeCopy(self: *Viewer) ?[]u8 {
+        var taken: ?[]u8 = null;
+        var it = self.panes.iterator();
+        while (it.next()) |kv| {
+            const text = kv.value_ptr.*.copied orelse continue;
+            kv.value_ptr.*.copied = null;
+            if (taken == null and self.paneShown(kv.key_ptr.*)) {
+                taken = text;
+            } else {
+                self.alloc.free(text);
+            }
+        }
+        return taken;
     }
 
     fn recaptureStaleShownPanes(self: *Viewer) Allocator.Error!void {

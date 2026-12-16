@@ -52,6 +52,7 @@ pub const ActionTag = enum(c_int) {
     pane_changed,
     command_complete,
     input_failed,
+    copied,
 };
 
 pub const ExitReason = enum(c_int) {
@@ -141,6 +142,7 @@ pub const ActionValue = extern union {
     pane_change: PaneChange,
     command: CommandCompletion,
     input_failure: Bytes,
+    copied: Bytes,
 };
 
 pub const Action = extern struct {
@@ -302,6 +304,14 @@ pub const Client = struct {
                 var value: Action = .{
                     .tag = .input_failed,
                     .value = .{ .input_failure = .fromSlice(body) },
+                };
+                self.emit(&value);
+            },
+
+            .copied => |text| {
+                var value: Action = .{
+                    .tag = .copied,
+                    .value = .{ .copied = .fromSlice(text) },
                 };
                 self.emit(&value);
             },
@@ -675,6 +685,9 @@ const TestContext = struct {
     retained_terminal: ?*SharedTerminal = null,
     input_failure_count: usize = 0,
     input_failure_body: [128]u8 = undefined,
+    copied_count: usize = 0,
+    copied_text: [128]u8 = undefined,
+    copied_len: usize = 0,
     input_failure_len: usize = 0,
 
     fn action(
@@ -760,6 +773,14 @@ const TestContext = struct {
                 @memcpy(self.input_failure_body[0..body.len], body);
                 self.input_failure_len = body.len;
                 self.input_failure_count += 1;
+            },
+            .copied => {
+                const text = value.value.copied.slice() catch
+                    @panic("invalid copied text");
+                if (text.len > self.copied_text.len) @panic("copied text too long");
+                @memcpy(self.copied_text[0..text.len], text);
+                self.copied_len = text.len;
+                self.copied_count += 1;
             },
         }
     }
@@ -858,6 +879,7 @@ test "tmux C client public ABI matches ghostty header" {
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.exit)), @as(c_int, c.GHOSTTY_TMUX_ACTION_EXIT));
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.command_complete)), @as(c_int, c.GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE));
     try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.input_failed)), @as(c_int, c.GHOSTTY_TMUX_ACTION_INPUT_FAILED));
+    try testing.expectEqual(@as(c_int, @intFromEnum(ActionTag.copied)), @as(c_int, c.GHOSTTY_TMUX_ACTION_COPIED));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.server)), @as(c_int, c.GHOSTTY_TMUX_EXIT_SERVER));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.unsupported_version)), @as(c_int, c.GHOSTTY_TMUX_EXIT_UNSUPPORTED_VERSION));
     try testing.expectEqual(@as(c_int, @intFromEnum(ExitReason.client_failure)), @as(c_int, c.GHOSTTY_TMUX_EXIT_CLIENT_FAILURE));
@@ -1167,6 +1189,32 @@ test "tmux C client initial size and structured exits" {
         try testing.expectEqual(ExitReason.client_failure, context.exit_reason.?);
         try testing.expectEqual(0, context.exit_detail_len);
     }
+}
+
+test "tmux C client reports the text tmux says was copied" {
+    const testing = std.testing;
+    var context: TestContext = .{};
+    var client = try Client.init(testing.allocator, testConfig(&context));
+    defer client.deinit();
+    context.client = &client;
+    try openPaneTestClient(&client);
+
+    try feedTest(&client, "%paste-buffer-changed buffer7\n");
+    var outbound: Bytes = undefined;
+    try testing.expectEqual(
+        Result.ok,
+        ghostty_tmux_client_outbound(&client, &outbound),
+    );
+    try testing.expectEqualStrings("show-buffer -b buffer7\n", try outbound.slice());
+    try consumeAllTest(&client);
+    try testing.expectEqual(0, context.copied_count);
+
+    try feedTest(&client, "%begin 9 9 1\ncopied \xc3\xa9 text\n%end 9 9 1\n");
+    try testing.expectEqual(1, context.copied_count);
+    try testing.expectEqualStrings(
+        "copied \xc3\xa9 text",
+        context.copied_text[0..context.copied_len],
+    );
 }
 
 test "tmux C client pane input validation and action mapping" {

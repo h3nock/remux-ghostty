@@ -47,6 +47,17 @@
 //! published the change, and what the client wrote. It also needs:
 //!
 //! - REMUX_TMUX_LIVE_PANE_SIZE_REPORT: the path of the report it writes.
+//!
+//! Copies: another client sets buffers, by name and without one, and copies
+//! a line in copy mode. From tmux 3.4 the client must report the text of
+//! each buffer tmux named itself, and of no other. Before 3.4 tmux says
+//! nothing of its buffers and the client must ask for none: tmux 3.1
+//! answers `show-buffer` on a control connection with a line outside its
+//! reply, which ends the session. Then the pane's program copies by itself
+//! (OSC 52, plain and wrapped for tmux's passthrough), which the client must
+//! report from the pane's output on every tmux. It also needs:
+//!
+//! - REMUX_TMUX_LIVE_COPY_REPORT: the path of the report it writes.
 
 const std = @import("std");
 const testing = std.testing;
@@ -219,7 +230,7 @@ const Run = struct {
                     try self.compare(body);
                 }
             },
-            .pane_changed, .input_failed => {},
+            .pane_changed, .input_failed, .copied => {},
         }
     }
 
@@ -675,6 +686,11 @@ const PasteRun = struct {
     written: usize = 0,
     recaptures: usize = 0,
 
+    /// The texts the client reported as copied, and the buffers it asked
+    /// tmux for.
+    copies: std.ArrayList([]u8) = .empty,
+    buffer_reads: usize = 0,
+
     const Completion = struct {
         token: CommandToken,
         ok: bool,
@@ -684,6 +700,8 @@ const PasteRun = struct {
     fn deinit(self: *PasteRun) void {
         for (self.completions.items) |item| testing.allocator.free(item.body);
         self.completions.deinit(testing.allocator);
+        for (self.copies.items) |text| testing.allocator.free(text);
+        self.copies.deinit(testing.allocator);
         self.client.deinit();
         testing.allocator.free(self.buffer);
     }
@@ -711,6 +729,11 @@ const PasteRun = struct {
                 });
             },
             .windows => self.topologies += 1,
+            .copied => |text| {
+                const copy = try testing.allocator.dupe(u8, text);
+                errdefer testing.allocator.free(copy);
+                try self.copies.append(testing.allocator, copy);
+            },
             .pane_changed, .input_failed => {},
         }
     }
@@ -721,6 +744,7 @@ const PasteRun = struct {
         if (out.len == 0) return;
         self.written += out.len;
         self.recaptures += std.mem.count(u8, out, ":pause'");
+        self.buffer_reads += std.mem.count(u8, out, "show-buffer");
         try self.child.stdin.?.writeStreamingAll(testing.io, out);
         try self.client.consumeOutbound(out.len);
     }
@@ -1166,7 +1190,7 @@ fn windowSizeRun(live: *Live, version: []const u8) !bool {
         asked catch |err| switch (err) {
             error.Unsupported => {
                 // Only a tmux older than 3.3 may refuse it.
-                if (atLeastTmux33(version)) return err;
+                if (atLeastTmux3(version, 3)) return err;
                 try live.print("tmux has no window size before 3.3", .{});
                 return true;
             },
@@ -1210,11 +1234,11 @@ fn windowSizeRun(live: *Live, version: []const u8) !bool {
 }
 
 /// Whether `tmux -V` output such as "tmux 3.5a" names 3.3 or later.
-fn atLeastTmux33(version: []const u8) bool {
+fn atLeastTmux3(version: []const u8, least_minor: usize) bool {
     var numbers = std.mem.tokenizeAny(u8, version, " -.abcdefghijklmnopqrstuvwxyz");
     const major = std.fmt.parseInt(usize, numbers.next() orelse return false, 10) catch return false;
     const minor = std.fmt.parseInt(usize, numbers.next() orelse return false, 10) catch return false;
-    return major > 3 or (major == 3 and minor >= 3);
+    return major > 3 or (major == 3 and minor >= least_minor);
 }
 
 test "tmux client window sizes change only their window and keep a real tmux's panes" {
@@ -1584,7 +1608,7 @@ fn attachClient(live: *Live, run: *PasteRun, rows: u16) !void {
     run.* = .{
         .live = live,
         .child = try std.process.spawn(testing.io, .{
-            .argv = &.{ live.bin, "-L", live.socket, "-f", "/dev/null", "-C", "attach", "-t", "s" },
+            .argv = &.{ live.bin, "-L", live.socket, "-f", "/dev/null", "-u", "-C", "attach", "-t", "s" },
             .environ_map = &live.env,
             .stdin = .pipe,
             .stdout = .pipe,
@@ -1764,6 +1788,143 @@ test "tmux client panes have a real tmux's sizes under pane status lines and scr
         };
     }
     try live.print("runs={d} mismatches={d} errors={d}", .{ live.runs, live.mismatches, live.errors });
+    try testing.expectEqual(0, live.mismatches);
+    try testing.expectEqual(0, live.errors);
+}
+
+/// Whether `tmux -V` output such as "tmux 3.5a" names 3.4 or later, the
+/// versions that say when a buffer is set.
+fn copyRun(live: *Live, version: []const u8) !void {
+    var socket_buffer: [64]u8 = undefined;
+    live.socket = try std.fmt.bufPrint(&socket_buffer, "remux-copy-live-{d}", .{std.c.getpid()});
+    try live.tmux(&.{"kill-server"});
+    defer live.tmux(&.{"kill-server"}) catch {};
+
+    // A pane's program prints each line it is sent as a `printf` format, to send escape sequences of its own.
+    const printer = "while read -r line; do printf \"$line\"; done";
+    try live.tmux(&.{ "new-session", "-d", "-s", "s", "-x", "50", "-y", "12", "echo COPYLINE; " ++ printer });
+    live.runs += 1;
+
+    var run: PasteRun = undefined;
+    try attachClient(live, &run, 12);
+    defer run.child.kill(testing.io);
+    defer run.deinit();
+
+    // What somebody copies: lines, a blank one, indentation, text outside ASCII and a line that
+    // starts like one of tmux's own.
+    const text = "first line\n\n    four spaces\n\tsecond \"line\" \\ $x ~\n% not a notice\nh\u{e9}llo \u{2192} \u{2502} \u{1f642}";
+    const says = atLeastTmux3(version, 4);
+    const buffers: []const []const u8 = if (says) &.{ text, "COPYLINE" } else &.{};
+
+    // A buffer tmux names itself, as a pipe into `load-buffer` makes.
+    try live.tmux(&.{ "set-buffer", text });
+    // Buffers with names: somebody's own, and one like this client's paste.
+    try live.tmux(&.{ "set-buffer", "-b", "named", "not a copy" });
+    try live.tmux(&.{ "set-buffer", "-b", "remux-paste-0123456789abcdef", "a paste" });
+    // Copy mode, as another client attached to the session uses it.
+    try live.tmux(&.{ "copy-mode", "-t", "s:" });
+    try live.tmux(&.{ "send-keys", "-t", "s:", "-X", "search-backward", "COPYLINE" });
+    try live.tmux(&.{ "send-keys", "-t", "s:", "-X", "select-line" });
+    try live.tmux(&.{ "send-keys", "-t", "s:", "-X", "copy-selection-and-cancel" });
+
+    for (0..40) |_| {
+        if (run.copies.items.len >= buffers.len and says) break;
+        _ = try run.pump(50);
+    }
+
+    // A program's own copy, at tmux's defaults: OSC 52 as it is, and as a program wraps it for the terminal
+    // outside tmux, ended by BEL and by ST. Every tmux leaves them in the pane's output, whatever it says of
+    // its buffers, and sets no buffer for them.
+    const programs = [_][2][]const u8{
+        .{ "\\033]52;c;cGxhaW4=\\007", "plain" },
+        .{ "\\033Ptmux;\\033\\033]52;c;d3JhcHBlZCBiZWw=\\007\\033\\\\", "wrapped bel" },
+        .{ "\\033Ptmux;\\033\\033]52;c;d3JhcHBlZCBzdA==\\033\\033\\\\\\033\\\\", "wrapped st" },
+    };
+    for (programs) |program| {
+        const before = run.copies.items.len;
+        try live.tmux(&.{ "send-keys", "-t", "s:", "-l", program[0] });
+        try live.tmux(&.{ "send-keys", "-t", "s:", "Enter" });
+        for (0..40) |_| {
+            if (run.copies.items.len > before) break;
+            _ = try run.pump(50);
+        }
+    }
+
+    // Only the session's current window copies. A second window becomes the current one: the same copy from
+    // the first window's program is dropped, and the second window's lands.
+    try live.tmux(&.{ "new-window", "-t", "s:", printer });
+    try run.settle();
+    try live.tmux(&.{ "send-keys", "-t", "s:0", "-l", "\\033]52;c;b3RoZXIgd2luZG93\\007" });
+    try live.tmux(&.{ "send-keys", "-t", "s:0", "Enter" });
+    try run.settle();
+    try live.tmux(&.{ "send-keys", "-t", "s:1", "-l", "\\033]52;c;Y3VycmVudCB3aW5kb3c=\\007" });
+    try live.tmux(&.{ "send-keys", "-t", "s:1", "Enter" });
+    for (0..40) |_| {
+        if (run.copies.items.len > buffers.len + programs.len) break;
+        _ = try run.pump(50);
+    }
+    try run.settle();
+
+    // The session is still there and answers.
+    const token = try run.client.enqueueCommand("display-message -p alive");
+    const alive = try run.completion(token);
+
+    var ok = alive.ok and std.mem.eql(u8, alive.body, "alive") and
+        run.copies.items.len == buffers.len + programs.len + 1 and
+        std.mem.eql(u8, "current window", run.copies.items[run.copies.items.len - 1]) and
+        run.buffer_reads == buffers.len;
+    if (ok) for (buffers, run.copies.items[0..buffers.len]) |want, got| {
+        if (!std.mem.eql(u8, want, got)) ok = false;
+    };
+    if (ok) for (programs, run.copies.items[buffers.len..][0..programs.len]) |program, got| {
+        if (!std.mem.eql(u8, program[1], got)) ok = false;
+    };
+    try live.print("== {s}: tmux {s} of its buffers; buffers asked for {d}; texts reported {d}", .{
+        version,
+        if (says) "tells" else "says nothing",
+        run.buffer_reads,
+        run.copies.items.len,
+    });
+    for (run.copies.items) |got| {
+        const shown = try escaped(got);
+        defer testing.allocator.free(shown);
+        try live.print("  copied: {s}", .{shown});
+    }
+    try live.print("{s}", .{if (ok) "PASS" else "FAIL"});
+    if (!ok) live.mismatches += 1;
+}
+
+test "tmux client reports what a real tmux says was copied and what a program copies, and asks an older tmux nothing" {
+    const bin = env("REMUX_TMUX_LIVE_BIN") orelse return error.SkipZigTest;
+    const report_path = env("REMUX_TMUX_LIVE_COPY_REPORT") orelse return error.SkipZigTest;
+
+    var live: Live = .{
+        .bin = bin,
+        .gen = "",
+        .dir = "",
+        .socket = "",
+        .env = .init(testing.allocator),
+        .report = try std.Io.Dir.createFileAbsolute(testing.io, report_path, .{}),
+    };
+    defer live.env.deinit();
+    defer live.report.close(testing.io);
+    try live.env.put("PATH", "/usr/bin:/bin");
+    try live.env.put("HOME", env("HOME") orelse "/");
+    try live.env.put("TERM", "xterm-256color");
+    // No UTF-8 locale, as a command run over SSH often has none: the client asks tmux for UTF-8 itself.
+    try live.env.put("LC_ALL", "C");
+    try live.env.put("SHELL", "/bin/sh");
+
+    const version_result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ bin, "-V" } });
+    defer testing.allocator.free(version_result.stdout);
+    defer testing.allocator.free(version_result.stderr);
+    const version = std.mem.trim(u8, version_result.stdout, " \r\n");
+
+    copyRun(&live, version) catch |err| {
+        live.errors += 1;
+        try live.print("ERROR {s}: {s}", .{ version, @errorName(err) });
+    };
+    try live.print("mismatches={d} errors={d}", .{ live.mismatches, live.errors });
     try testing.expectEqual(0, live.mismatches);
     try testing.expectEqual(0, live.errors);
 }

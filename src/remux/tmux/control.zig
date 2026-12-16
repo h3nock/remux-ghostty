@@ -285,6 +285,18 @@ pub const Parser = struct {
         };
     }
 
+    /// The names tmux gives buffers itself: `buffer` and a number
+    /// (`paste_add`). A name is sent back to tmux in a command, so nothing
+    /// else passes.
+    fn isAutomaticBufferName(name: []const u8) bool {
+        const prefix = "buffer";
+        if (!std.mem.startsWith(u8, name, prefix)) return false;
+        const digits = name[prefix.len..];
+        if (digits.len == 0) return false;
+        for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+        return true;
+    }
+
     fn parseNotification(self: *Parser) ParseError!?Notification {
         assert(self.state == .notification);
 
@@ -645,11 +657,18 @@ pub const Parser = struct {
             // Important: do not clear buffer here since client/name point to it
             self.state = .idle;
             return .{ .client_session_changed = .{ .client = client, .session_id = session_id, .name = name } };
-        } else if (std.mem.eql(u8, cmd, "%paste-buffer-changed") or
-            std.mem.eql(u8, cmd, "%paste-buffer-deleted"))
-        {
-            // Nothing here follows tmux's paste buffers, and every paste of
-            // this client's own makes tmux send both.
+        } else if (std.mem.eql(u8, cmd, "%paste-buffer-changed")) {
+            // tmux 3.4 and later say so whenever a buffer is set, this
+            // client's own paste buffer included. Only a buffer tmux named
+            // itself is a copy. Every other name is dropped here.
+            const name = std.mem.trimStart(u8, line[cmd.len..], " ");
+            if (isAutomaticBufferName(name)) {
+                // Important: do not clear buffer here since name points to it
+                self.state = .idle;
+                return .{ .paste_buffer_changed = .{ .name = name } };
+            }
+        } else if (std.mem.eql(u8, cmd, "%paste-buffer-deleted")) {
+            // Nothing here follows a buffer after it has been read.
         } else {
             // Unknown notification, log it and return to idle state.
             log.warn("unknown tmux control mode notification={s}", .{cmd});
@@ -823,6 +842,14 @@ pub const Notification = union(enum) {
     /// The client has detached.
     client_detached: struct {
         client: []const u8,
+    },
+
+    /// A buffer tmux named itself (`buffer` and a number) was set: something
+    /// was copied. tmux 3.4 and later send it, to every control client of
+    /// the server. The name borrows parser storage until the next input
+    /// byte.
+    paste_buffer_changed: struct {
+        name: []const u8,
     },
 
     /// The client is now attached to the session with ID session-id, which is
@@ -1414,7 +1441,7 @@ test "tmux client-detached" {
     try testing.expectEqualStrings("/dev/pts/1", n.client_detached.client);
 }
 
-test "tmux paste buffer notifications are dropped" {
+test "tmux paste buffer notifications are dropped unless tmux named the buffer" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -1422,6 +1449,11 @@ test "tmux paste buffer notifications are dropped" {
     defer c.deinit();
     for ("%paste-buffer-changed remux-paste-0123456789abcdef\n" ++
         "%paste-buffer-deleted remux-paste-0123456789abcdef\n" ++
+        "%paste-buffer-changed clip0\n" ++
+        "%paste-buffer-changed buffer\n" ++
+        "%paste-buffer-changed buffer12x\n" ++
+        "%paste-buffer-changed\n" ++
+        "%paste-buffer-deleted buffer3\n" ++
         "%client-detached /dev/pts/1") |byte|
     {
         try testing.expect(try c.put(byte) == null);
