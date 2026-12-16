@@ -1322,9 +1322,10 @@ typedef enum {
   GHOSTTY_TMUX_ACTION_PANE_CHANGED,
   GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE,
   GHOSTTY_TMUX_ACTION_INPUT_FAILED,
-  // Text copied on the tmux server: the contents of a buffer tmux named
-  // itself and said was set (tmux 3.4 and later). The bytes are borrowed for
-  // the callback and are not checked to be UTF-8.
+  // Text copied in the session: the contents of a buffer tmux named itself
+  // and said was set (tmux 3.4 and later), or the text a program in the
+  // current window wrote to the clipboard (OSC 52 and the like). The bytes
+  // are borrowed for the callback and are not checked to be UTF-8.
   GHOSTTY_TMUX_ACTION_COPIED,
 } ghostty_tmux_action_tag_e;
 

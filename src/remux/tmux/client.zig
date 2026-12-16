@@ -113,10 +113,12 @@ pub const ControlClient = struct {
         command_complete: CommandCompletion,
         input_failed: []const u8,
 
-        /// Text copied on the tmux server: the contents of a buffer tmux
-        /// named itself and said was set, which tmux 3.4 and later do.
-        /// Borrowed for the callback. tmux's reply ends at the text's last
-        /// line, so line breaks that end the text aren't part of it.
+        /// Text copied in the session, borrowed for the callback. Either
+        /// the contents of a buffer tmux named itself and said was set,
+        /// which tmux 3.4 and later do: tmux's reply ends at the text's last
+        /// line, so line breaks that end the text aren't part of it. Or the
+        /// text a program in the current window wrote to the clipboard (OSC
+        /// 52 and the like, `Viewer.takeCopy`), as the program sent it.
         copied: []const u8,
     };
     pub const ExitReason = Viewer.ExitReason;
@@ -816,6 +818,13 @@ pub const ControlClient = struct {
                 // a layout change.
                 if (viewer.takePaneRectChanges() and self.client.state != .closed) {
                     self.emitHost(.{ .windows = viewer.windows.items });
+                }
+
+                // A program in the current window copied, in the output
+                // just fed or in output replayed after a recapture.
+                if (viewer.takeCopy()) |text| {
+                    defer viewer.alloc.free(text);
+                    if (self.client.state != .closed) self.emitHost(.{ .copied = text });
                 }
             }
 
@@ -2531,6 +2540,71 @@ fn expectPasteOutbound(
         ),
         client.outboundBytes(),
     );
+}
+
+/// Feeds one line of pane output and returns how many copies the host was
+/// told of, the last one's text in `actions.copied_text`.
+fn feedForCopies(client: *ControlClient, actions: *TestActions, comptime line: []const u8) !usize {
+    actions.records.clearRetainingCapacity();
+    try client.feed("%output " ++ line ++ "\n", actions);
+    var copies: usize = 0;
+    for (actions.records.items) |record| {
+        if (record == .copied) copies += 1;
+    }
+    return copies;
+}
+
+test "control client reports the text a program in the current window copies, and nothing else" {
+    const testing = std.testing;
+
+    var client = try ControlClient.init(testing.io, testing.allocator, .{});
+    defer client.deinit();
+    var actions: TestActions = .{};
+    defer actions.deinit();
+    try openWindowsTestClient(&client, &actions, "3.5a");
+
+    // OSC 52 as a program sends it to its terminal, and as a program that
+    // knows it runs in tmux wraps it for the terminal outside, ended by BEL
+    // and by ST. tmux leaves all three in the pane's output.
+    try testing.expectEqual(1, try feedForCopies(&client, &actions, "%1 a\\033]52;c;cGxhaW4=\\007b"));
+    try testing.expectEqualStrings("plain", actions.copied_text[0..actions.copied_len]);
+    try testing.expectEqual(1, try feedForCopies(
+        &client,
+        &actions,
+        "%1 \\033Ptmux;\\033\\033]52;c;Y2Fmw6kKdHdv\\007\\033\\134",
+    ));
+    try testing.expectEqualStrings("caf\xc3\xa9\ntwo", actions.copied_text[0..actions.copied_len]);
+    try testing.expectEqual(1, try feedForCopies(
+        &client,
+        &actions,
+        "%0 \\033Ptmux;\\033\\033]52;c;c3Q=\\033\\033\\134\\033\\134",
+    ));
+    try testing.expectEqualStrings("st", actions.copied_text[0..actions.copied_len]);
+
+    // A sequence tmux cut between two lines of output is one copy, told
+    // when it ends.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;c;cGxh"));
+    try testing.expectEqual(1, try feedForCopies(&client, &actions, "%1 aW4=\\007"));
+    try testing.expectEqualStrings("plain", actions.copied_text[0..actions.copied_len]);
+
+    // Two copies in one line of output: the clipboard holds the last.
+    try testing.expectEqual(1, try feedForCopies(
+        &client,
+        &actions,
+        "%1 \\033]52;c;cGxhaW4=\\007\\033]52;c;c3Q=\\007",
+    ));
+    try testing.expectEqualStrings("st", actions.copied_text[0..actions.copied_len]);
+
+    // Pane 3 is in the window the session isn't on.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%3 \\033]52;c;cGxhaW4=\\007"));
+    // It is dropped, not kept for the next output of the current window.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 text"));
+
+    // A clear, a write to the primary selection and a read.
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;c;\\007"));
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;p;cGxhaW4=\\007"));
+    try testing.expectEqual(0, try feedForCopies(&client, &actions, "%1 \\033]52;c;?\\007"));
+    try testing.expectEqualStrings("", client.outboundBytes());
 }
 
 /// A client of tmux `version` with panes 0, 1 and 2 in one window and pane 3

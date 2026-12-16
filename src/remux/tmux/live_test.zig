@@ -53,7 +53,9 @@
 //! each buffer tmux named itself, and of no other. Before 3.4 tmux says
 //! nothing of its buffers and the client must ask for none: tmux 3.1
 //! answers `show-buffer` on a control connection with a line outside its
-//! reply, which ends the session. It also needs:
+//! reply, which ends the session. Then the pane's program copies by itself
+//! (OSC 52, plain and wrapped for tmux's passthrough), which the client must
+//! report from the pane's output on every tmux. It also needs:
 //!
 //! - REMUX_TMUX_LIVE_COPY_REPORT: the path of the report it writes.
 
@@ -1798,7 +1800,9 @@ fn copyRun(live: *Live, version: []const u8) !void {
     try live.tmux(&.{"kill-server"});
     defer live.tmux(&.{"kill-server"}) catch {};
 
-    try live.tmux(&.{ "new-session", "-d", "-s", "s", "-x", "50", "-y", "12", "echo COPYLINE; exec sleep 100000" });
+    // A pane's program prints each line it is sent as a `printf` format, to send escape sequences of its own.
+    const printer = "while read -r line; do printf \"$line\"; done";
+    try live.tmux(&.{ "new-session", "-d", "-s", "s", "-x", "50", "-y", "12", "echo COPYLINE; " ++ printer });
     live.runs += 1;
 
     var run: PasteRun = undefined;
@@ -1810,7 +1814,7 @@ fn copyRun(live: *Live, version: []const u8) !void {
     // starts like one of tmux's own.
     const text = "first line\n\n    four spaces\n\tsecond \"line\" \\ $x ~\n% not a notice\nh\u{e9}llo \u{2192} \u{2502} \u{1f642}";
     const says = atLeastTmux3(version, 4);
-    const expected: []const []const u8 = if (says) &.{ text, "COPYLINE" } else &.{};
+    const buffers: []const []const u8 = if (says) &.{ text, "COPYLINE" } else &.{};
 
     // A buffer tmux names itself, as a pipe into `load-buffer` makes.
     try live.tmux(&.{ "set-buffer", text });
@@ -1824,7 +1828,39 @@ fn copyRun(live: *Live, version: []const u8) !void {
     try live.tmux(&.{ "send-keys", "-t", "s:", "-X", "copy-selection-and-cancel" });
 
     for (0..40) |_| {
-        if (run.copies.items.len >= expected.len and says) break;
+        if (run.copies.items.len >= buffers.len and says) break;
+        _ = try run.pump(50);
+    }
+
+    // A program's own copy, at tmux's defaults: OSC 52 as it is, and as a program wraps it for the terminal
+    // outside tmux, ended by BEL and by ST. Every tmux leaves them in the pane's output, whatever it says of
+    // its buffers, and sets no buffer for them.
+    const programs = [_][2][]const u8{
+        .{ "\\033]52;c;cGxhaW4=\\007", "plain" },
+        .{ "\\033Ptmux;\\033\\033]52;c;d3JhcHBlZCBiZWw=\\007\\033\\\\", "wrapped bel" },
+        .{ "\\033Ptmux;\\033\\033]52;c;d3JhcHBlZCBzdA==\\033\\033\\\\\\033\\\\", "wrapped st" },
+    };
+    for (programs) |program| {
+        const before = run.copies.items.len;
+        try live.tmux(&.{ "send-keys", "-t", "s:", "-l", program[0] });
+        try live.tmux(&.{ "send-keys", "-t", "s:", "Enter" });
+        for (0..40) |_| {
+            if (run.copies.items.len > before) break;
+            _ = try run.pump(50);
+        }
+    }
+
+    // Only the session's current window copies. A second window becomes the current one: the same copy from
+    // the first window's program is dropped, and the second window's lands.
+    try live.tmux(&.{ "new-window", "-t", "s:", printer });
+    try run.settle();
+    try live.tmux(&.{ "send-keys", "-t", "s:0", "-l", "\\033]52;c;b3RoZXIgd2luZG93\\007" });
+    try live.tmux(&.{ "send-keys", "-t", "s:0", "Enter" });
+    try run.settle();
+    try live.tmux(&.{ "send-keys", "-t", "s:1", "-l", "\\033]52;c;Y3VycmVudCB3aW5kb3c=\\007" });
+    try live.tmux(&.{ "send-keys", "-t", "s:1", "Enter" });
+    for (0..40) |_| {
+        if (run.copies.items.len > buffers.len + programs.len) break;
         _ = try run.pump(50);
     }
     try run.settle();
@@ -1834,10 +1870,14 @@ fn copyRun(live: *Live, version: []const u8) !void {
     const alive = try run.completion(token);
 
     var ok = alive.ok and std.mem.eql(u8, alive.body, "alive") and
-        run.copies.items.len == expected.len and
-        run.buffer_reads == expected.len;
-    if (ok) for (expected, run.copies.items) |want, got| {
+        run.copies.items.len == buffers.len + programs.len + 1 and
+        std.mem.eql(u8, "current window", run.copies.items[run.copies.items.len - 1]) and
+        run.buffer_reads == buffers.len;
+    if (ok) for (buffers, run.copies.items[0..buffers.len]) |want, got| {
         if (!std.mem.eql(u8, want, got)) ok = false;
+    };
+    if (ok) for (programs, run.copies.items[buffers.len..][0..programs.len]) |program, got| {
+        if (!std.mem.eql(u8, program[1], got)) ok = false;
     };
     try live.print("== {s}: tmux {s} of its buffers; buffers asked for {d}; texts reported {d}", .{
         version,
@@ -1854,7 +1894,7 @@ fn copyRun(live: *Live, version: []const u8) !void {
     if (!ok) live.mismatches += 1;
 }
 
-test "tmux client reports what a real tmux says was copied, and asks an older tmux nothing" {
+test "tmux client reports what a real tmux says was copied and what a program copies, and asks an older tmux nothing" {
     const bin = env("REMUX_TMUX_LIVE_BIN") orelse return error.SkipZigTest;
     const report_path = env("REMUX_TMUX_LIVE_COPY_REPORT") orelse return error.SkipZigTest;
 
